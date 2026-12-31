@@ -32,7 +32,7 @@ if os.environ.get("FASTMCP_SHOW_SERVER_BANNER") is None:
 if os.environ.get("FASTMCP_LOG_LEVEL") is None:
     os.environ["FASTMCP_LOG_LEVEL"] = "ERROR"
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 from src.trellis import core  # noqa: E402
 from src.trellis.api import create_api_app  # noqa: E402
@@ -114,7 +114,7 @@ def _run_mcp() -> None:
         _bundle_token()
         _require_key_for_network_bind()
         uvicorn.run(
-            core.LocalHttpGuard(app),
+            app,
             host=os.environ.get("TRELLIS_HOST", "127.0.0.1"),
             port=int(os.environ.get("TRELLIS_PORT", "17317")),
         )
@@ -170,7 +170,8 @@ def _cli_sync(argv: list) -> int:
 
     Lets agents sync a project in a background shell when the MCP client's
     tool timeout is shorter than the sync (first index takes 5-15 min).
-    Prints a heartbeat every 30s and a JSON summary at the end.
+    Prints a heartbeat every 30s and a JSON summary at the end; a failed
+    index also prints the engine's error to stderr.
     """
     import threading
 
@@ -223,6 +224,9 @@ def _cli_sync(argv: list) -> int:
             sync_result = bridge.incremental_sync()
         else:
             sync_result = bridge.sync_project()
+        success = sync_result.get("success", False)
+        if not success:
+            print(f"error: {core.sync_failure_detail(sync_result)}", file=sys.stderr, flush=True)
         health = bridge.health_check()
     except Exception as e:
         job["state"] = "failed"
@@ -234,11 +238,6 @@ def _cli_sync(argv: list) -> int:
     finally:
         done.set()
 
-    success = (
-        sync_result.get("success", False)
-        if isinstance(sync_result, dict)
-        else bool(sync_result)
-    )
     job["state"] = "completed" if success else "failed"
     job["finished_at"] = core.now_iso()
     job["detail"] = "" if success else "sync exited without success"

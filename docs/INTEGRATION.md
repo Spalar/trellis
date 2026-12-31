@@ -139,3 +139,49 @@ The same 20 tools available over stdio then work over the network.
 | `TRELLIS_ALLOW_NO_AUTH` | off | Skip token check, loopback binds only |
 | `TRELLIS_TRUSTED_HOSTS` | _(empty)_ | Extra allowed Host/Origin names |
 | `TRELLIS_UI` | `on` | `off` makes the API headless (no visualizer at `/`) |
+| `TRELLIS_PROJECT_ROOTS` | _(empty)_ | Folders `POST /projects` may register repos from (separated by `;` on Windows, `:` elsewhere). Empty keeps REST registration off |
+| `TRELLIS_MANAGED_PROJECTS_ONLY` | off | `1`: only explicit registrations count; Trellis never lists a repo under its folder name on its own |
+| `TRELLIS_UI_TICKETS` | off | `1`: the UI opens with a single-use `?ticket=` link and the page carries a 30-minute session token, never the key |
+| `TRELLIS_PLUGINS` | _(empty)_ | Comma-separated Python modules whose `register(app, core)` adds routes to the API |
+| `TRELLIS_SYNC_TIMEOUT` | `3600` | Seconds allowed for an index build |
+
+## Running Trellis behind your own backend
+
+Everything a backend needs to own the project list is built in; no source
+patching.
+
+**Register and index.** `POST /projects` with `{"id", "path"}` registers a
+repo that lies inside `TRELLIS_PROJECT_ROOTS` and starts a full index in the
+background. It answers `202 {"id", "path", "registered": true, "sync": {...}}`.
+Poll `GET /projects/{id}` until `sync.state` is `completed` or `failed`.
+Errors: `400` bad body/id/path, `403` roots not configured, `413` body too
+large. Registering again is safe; a running build is reported, not restarted.
+
+**Re-index.** `POST /graph/{id}/sync?background=true` answers
+`202 {"project_id", "started", "sync"}` at once (`started` is false when a
+build was already running). Without `background` the call waits and returns
+`{"success", "stdout", "stderr"}` as before. A build that was running when the
+server stopped is marked `failed` at the next start.
+
+**Unknown projects.** Every project route answers
+`404 {"error", "code": "unknown_project"}` for an id that is not registered.
+A symbol that is not in the index is still `200` with an `error` field.
+
+**Source.** `GET /projects/{id}/search` returns each hit's `code_content` as
+whole lines read from the file. A long one is cut on a line boundary and then
+carries `code_lines` (`"12-80 of 12-140"`) and a `more` hint; `source=false`
+leaves source out.
+`GET /projects/{id}/symbol/{symbol}?from_line=N` returns one symbol with
+callers, callees and source, and pages through long source.
+
+**UI links.** With `TRELLIS_UI_TICKETS=1` the key is never accepted in the
+address bar. Your backend makes a ticket and redirects the browser to
+`/?ticket=<ticket>`; it opens the page once within 60 seconds. A ticket is
+`link.<expiry>.<nonce>.<mac>` where `mac` is HMAC-SHA256 under the API key of
+`trellis-ui:link:<expiry>:<nonce>` (hex). `src/trellis/ui_ticket.py` is
+standard-library only and can be copied: `issue_link(key)`.
+
+**Plugins.** A module named in `TRELLIS_PLUGINS` must define
+`register(app, core)`: `app` is the FastAPI app (add routes; the guard already
+covers them), `core` is `src.trellis.core` (`get_bridge`, `sync_jobs`, ...). A
+plugin that fails to import stops the server at start.

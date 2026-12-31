@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import re
+import tokenize
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -80,7 +81,21 @@ class RouterUrls:
     router: Router
 
 
+@dataclass
+class I18n:
+    """i18n_patterns(...): routes served with an optional language prefix."""
+
+    patterns: list
+
+
 _UNKNOWN = object()
+
+
+def _pattern_list(value: object) -> list:
+    """A urlpatterns-like value (list, tuple, router.urls, i18n_patterns()) as a list."""
+    if isinstance(value, (RouterUrls, I18n)):
+        return [value]
+    return list(value) if isinstance(value, (list, tuple)) else []
 
 
 class _UrlConfEvaluator:
@@ -130,14 +145,25 @@ class _UrlConfEvaluator:
 
     @staticmethod
     def _add(left: object, right: object) -> object:
-        if isinstance(right, RouterUrls):
-            right = [right]
+        left, right = (
+            [side] if isinstance(side, (RouterUrls, I18n)) else side for side in (left, right)
+        )
         if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
             return list(left) + list(right)
         if isinstance(left, str) and isinstance(right, str):
             return left + right
         # `urlpatterns += static(...)`: keep the routes we do know
         return list(left) if isinstance(left, (list, tuple)) else _UNKNOWN
+
+    def _items(self, nodes: List[ast.expr]) -> list:
+        """Evaluated elements, with `*patterns` spliced in."""
+        items: list = []
+        for node in nodes:
+            if isinstance(node, ast.Starred):
+                items += _pattern_list(self.evaluate(node.value))
+            else:
+                items.append(self.evaluate(node))
+        return items
 
     def evaluate(self, node: ast.AST) -> object:
         if isinstance(node, ast.Constant):
@@ -151,14 +177,12 @@ class _UrlConfEvaluator:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             return self._add(self.evaluate(node.left), self.evaluate(node.right))
         if isinstance(node, (ast.List, ast.Tuple)):
-            items = [self.evaluate(e) for e in node.elts if not isinstance(e, ast.Starred)]
+            items = self._items(node.elts)
             return items if isinstance(node, ast.List) else tuple(items)
         if isinstance(node, ast.Dict):
-            return {
-                self.evaluate(k): self.evaluate(v)
-                for k, v in zip(node.keys, node.values)
-                if k is not None
-            }
+            pairs = [(self.evaluate(k), v) for k, v in zip(node.keys, node.values) if k is not None]
+            # A key that is not a constant evaluates to an unhashable Ref.
+            return {k: self.evaluate(v) for k, v in pairs if isinstance(k, (str, int))}
         if isinstance(node, ast.Name):
             return self.env.get(node.id, Ref((node.id,)))
         if isinstance(node, ast.Attribute):
@@ -174,7 +198,7 @@ class _UrlConfEvaluator:
 
     def _call(self, node: ast.Call) -> object:
         func = node.func
-        args = [self.evaluate(a) for a in node.args]
+        args = self._items(node.args)
         kwargs = {k.arg: self.evaluate(k.value) for k in node.keywords if k.arg}
         if isinstance(func, ast.Attribute):
             owner = self.evaluate(func.value)
@@ -195,6 +219,8 @@ class _UrlConfEvaluator:
         if name == "include" and args:
             target = args[0]
             return Include(target[0] if isinstance(target, tuple) and target else target)
+        if name == "i18n_patterns":
+            return I18n(args)
         if name.endswith("Router"):
             return Router()
         # Wrappers such as format_suffix_patterns(urlpatterns) keep their input.
@@ -215,6 +241,8 @@ _CONVERTERS = {
     "uuid": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
     "path": ".+",
 }
+# Optional: prefix_default_language=False serves the default language without it.
+_LANGUAGE_PREFIX = "(?:[a-z]{2}(?:-[a-z0-9]+)*/)?"
 _REGEX_GROUP = re.compile(r"\(\?P<(\w+)>[^)]*\)")
 
 
@@ -234,6 +262,15 @@ def _segment(route: str, regex: bool) -> Tuple[str, str]:
     display = _REGEX_GROUP.sub(lambda m: f"<{m.group(1)}>", body)
     # Unnamed groups, so names repeated across include() levels still compile.
     return display, re.sub(r"\(\?P<\w+>", "(?:", body)
+
+
+def _router_segment(text: str) -> Tuple[str, str]:
+    """_segment for a DRF router prefix or @action url_path.
+
+    DRF treats these as regexes; one without a group is taken literally, and
+    `<int:pk>` converters are read as path() does.
+    """
+    return _segment(text, regex="(" in text)
 
 
 @dataclass
@@ -279,14 +316,16 @@ class DjangoRoutes:
     def _included_modules(self, patterns: list) -> List[str]:
         found = []
         for item in patterns:
-            if isinstance(item, list):
+            if isinstance(item, (list, tuple)):
                 found += self._included_modules(item)
+            elif isinstance(item, I18n):
+                found += self._included_modules(item.patterns)
             elif isinstance(item, Pattern) and isinstance(item.view, Include):
                 target = item.view.target
                 if isinstance(target, str) and self.indexer.module_path(target):
                     found.append(self.indexer.module_path(target))
-                elif isinstance(target, list):
-                    found += self._included_modules(target)
+                else:
+                    found += self._included_modules(_pattern_list(target))
         return found
 
     def build(self) -> List[Route]:
@@ -298,9 +337,11 @@ class DjangoRoutes:
         return routes
 
     def _read(self, path: str) -> Optional[str]:
+        """Source text, decoded as Python does (BOM and coding cookie)."""
         try:
-            return (self.indexer.project_path / path).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            with tokenize.open(self.indexer.project_path / path) as fh:
+                return fh.read()
+        except (OSError, SyntaxError, UnicodeDecodeError):
             return None
 
     def _patterns(self, path: str) -> list:
@@ -313,8 +354,7 @@ class DjangoRoutes:
             return []
         evaluator = _UrlConfEvaluator()
         evaluator.run(tree.body)
-        patterns = evaluator.env.get("urlpatterns")
-        return patterns if isinstance(patterns, list) else []
+        return _pattern_list(evaluator.env.get("urlpatterns"))
 
     def _expand(self, path: str, patterns: list, prefix: Tuple[str, str], out: List[Route], depth: int) -> None:
         if depth > _MAX_INCLUDE_DEPTH:
@@ -322,7 +362,10 @@ class DjangoRoutes:
         for item in patterns:
             if isinstance(item, RouterUrls):
                 self._expand_router(path, item.router, prefix, out)
-            elif isinstance(item, list):
+            elif isinstance(item, I18n):
+                localized = (prefix[0], prefix[1] + _LANGUAGE_PREFIX)
+                self._expand(path, item.patterns, localized, out, depth + 1)
+            elif isinstance(item, (list, tuple)):
                 self._expand(path, item, prefix, out, depth + 1)
             elif isinstance(item, Pattern) and isinstance(item.route, str):
                 display, regex = _segment(item.route, item.regex)
@@ -334,29 +377,32 @@ class DjangoRoutes:
                         module = self.indexer.module_path(target)
                         if module:
                             self._expand(module, self._patterns(module), full, out, depth + 1)
-                    elif isinstance(target, list):
-                        self._expand(path, target, full, out, depth + 1)
-                    elif isinstance(target, RouterUrls):
-                        self._expand_router(path, target.router, full, out)
+                    else:
+                        self._expand(path, _pattern_list(target), full, out, depth + 1)
                 elif isinstance(view, (Ref, AsView)):
-                    out.append(Route(full[0], full[1], path, view))
+                    # Django only anchors the end of a re_path() that has a "$".
+                    tail = ".*" if item.regex and not item.route.endswith("$") else ""
+                    out.append(Route(full[0], full[1] + tail, path, view))
 
     def _expand_router(self, path: str, router: Router, prefix: Tuple[str, str], out: List[Route]) -> None:
         for raw_prefix, viewset in router.registrations:
             if not isinstance(raw_prefix, str) or not isinstance(viewset, Ref):
                 continue
-            base = raw_prefix.strip("^$/")
+            base, base_rx = _router_segment(raw_prefix.strip("^$/"))
+            # Like DRF, an empty prefix drops the slash that would follow it.
+            lead, lead_rx = (f"{base}/", f"{base_rx}/") if base else ("", "")
             cls = self._class(path, viewset)
             available = self._viewset_actions(cls) if cls else {a for _, _, a in _ROUTER_ACTIONS}
             for detail in (False, True):
                 actions = {m: a for d, m, a in _ROUTER_ACTIONS if d == detail and a in available}
                 if actions:
-                    sub = f"{base}/<pk>/" if detail else f"{base}/"
-                    rx = re.escape(base) + ("/[^/.]+/" if detail else "/")
+                    sub = f"{lead}<pk>/" if detail else lead
+                    rx = lead_rx + ("[^/.]+/" if detail else "")
                     out.append(Route(prefix[0] + sub, prefix[1] + rx, path, ("router", viewset, actions)))
             for detail, methods, url_path, action in self._extra_actions(cls) if cls else []:
-                sub = f"{base}/<pk>/{url_path}/" if detail else f"{base}/{url_path}/"
-                rx = re.escape(base) + ("/[^/.]+/" if detail else "/") + re.escape(url_path) + "/"
+                url, url_rx = _router_segment(url_path)
+                sub = f"{lead}<pk>/{url}/" if detail else f"{lead}{url}/"
+                rx = lead_rx + ("[^/.]+/" if detail else "") + url_rx + "/"
                 out.append(
                     Route(prefix[0] + sub, prefix[1] + rx, path, ("router", viewset, {m: action for m in methods}))
                 )

@@ -497,8 +497,9 @@ Read the relevant reference file before Phase 2 (Strategy) of the workflow.
 
 ## Troubleshooting & Configuration Notes
 
-### Tool returns `response_too_large`
-- All tool responses are compact JSON with a hard size budget (`TRELLIS_MAX_RESPONSE_CHARS`, default 50000 chars) to protect your context window.
+### A response has a `_trimmed` entry (or returns `response_too_large`)
+- All tool responses are compact JSON within a size budget (`TRELLIS_MAX_RESPONSE_CHARS`, default 50000 chars) to protect your context window. A response over budget is shortened, not refused: `_trimmed.shortened` names each list that lost entries from its tail (`"callers": "120 of 900"`); counts and other fields are complete.
+- Long source in `trellis_get_function` comes in parts: `code_lines` says which lines you have and `more` gives the `from_line` for the next part. `callers_truncated: true` in `trellis_analyze_impact` means pass a higher `max_callers`.
 - Narrow the query: use a specific `module_path`, `feature_name`, or `function_path`, or lower `limit`/`max_nodes`.
 - Only raise `TRELLIS_MAX_RESPONSE_CHARS` on the server if you truly need the full payload.
 

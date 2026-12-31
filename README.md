@@ -102,7 +102,7 @@ make mcp-config                # interactive
 python scripts/mcp_setup.py --client codex --transport stdio --print
 ```
 
-By default it **prints** the config and the exact config-file location so you can verify it works with your client. Once verified, re-run with `--write` to merge it into the client's config file (existing entries are kept; the previous file is backed up to `.bak`).
+By default it **prints** the config and the exact config-file location so you can verify it works with your client. Once verified, re-run with `--write` to merge it into the client's config file (existing entries are kept; the previous file is kept as `<file>.<timestamp>.bak`). JSON with comments is read too, but comments are not carried over; a file that cannot be parsed is left unchanged.
 
 Supported presets (stdio and HTTP): **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **Kimi Code** (CLI, user or project scope), **VS Code / GitHub Copilot agent mode**, **Cursor**. Pick **"Unknown / other platform"** to get a full linking kit — both transports, the generic `mcpServers` snippet, and every known config location — so any other client can be linked by hand.
 
@@ -161,7 +161,7 @@ The build happens entirely in `out/` (gitignored), so it never collides with
 running MCP servers that execute `dist/trellis.exe`. Output:
 
 ```
-out/trellis-v0.2.0-windows-amd64.zip
+out/trellis-v<version>-windows-amd64.zip
 out/trellis.exe            # standalone executable
 ```
 
@@ -176,6 +176,11 @@ This copies `trellis.exe`, the `trellis/` folder, and the zip from `out/` into
 close your MCP sessions first.
 
 This bundles Python, all dependencies, the `code-graph-mcp` binary, visualizer HTML, docs, and a launcher script. Users just extract and run.
+
+All release scripts require `third_party/code-graph-mcp` to be exactly the
+commit recorded in this repository, without local changes (a `Cargo.lock`
+updated by `build_bridge.py` only prints a warning). Pass
+`--allow-unpinned-engine` to build a different checkout on purpose.
 
 ### Linux packages (amd64 and arm64)
 
@@ -196,26 +201,30 @@ Desktop and the Docker CLI on another context, run it with
 ### 1. Sync a Project
 
 ```bash
-# Via MCP tool (from your AI agent)
-trellis_sync(project_id="my-project", repo_path="/path/to/repo")
+# From source
+python server.py sync /path/to/repo --project-id my-project
 
-# Or via HTTP API
-curl http://localhost:17317/graph/my-project
+# From a release
+trellis sync /path/to/repo --project-id my-project
+
+# Rebuild the index of a project that is already registered, over HTTP
+curl -X POST -H "Authorization: Bearer $TRELLIS_API_KEY" http://localhost:17317/graph/my-project/sync
 ```
 
-**Note:** Project directories should be outside the trellis repo. Trellis stores index data in `~/.trellis/projects/{name}/`, not in your project directory.
+Indexing is an operator step: agents check it with `trellis_sync_status(project_id="my-project")`. The `trellis_sync` MCP tool exists only when the server runs with `TRELLIS_ENABLE_MCP_SYNC=1`.
 
-**Staying fresh:** after the first sync, the server-side file watcher re-indexes edited files automatically. Re-run `trellis_sync` only after large external changes (huge git pulls, branch switches) or when results look stale.
+**Note:** Project directories should be outside the trellis repo. The index is stored in the project itself, in `<repo>/.code-graph/` (do not commit it). Notes, the project registry and sync status are stored in the data directory (`~/.trellis`, or `TRELLIS_DATA_DIR`).
+
+**Staying fresh:** after the first sync, the server-side file watcher re-indexes edited files automatically. Re-run the sync only after large external changes (huge git pulls, branch switches) or when results look stale.
 
 ### 2. Analyze Impact
 
 ```bash
 # Before changing code, check what breaks
 trellis_analyze_impact(project_id="my-project", function_path="authenticate_user")
-
-# Or review a PR
-trellis_analyze_diff(project_id="my-project")
 ```
+
+To review a whole diff, run it once per changed function. `trellis_analyze_diff` is opt-in (start the server with `TRELLIS_ENABLE_DIFF_ANALYSIS=1`) because broad diffs are slow.
 
 ### 3. Create Documentation
 
@@ -253,7 +262,7 @@ Open `http://localhost:17317` for the interactive visualizer:
 | `make lint` | Run ruff linter |
 | `make format` | Format code with ruff |
 | `make check` | Health check (HTTP mode) |
-| `make clean` | Remove build artifacts |
+| `make clean` | Remove `.venv/`, caches, `build/` and `dist/` |
 
 ## Documentation
 
@@ -290,8 +299,10 @@ trellis/
 | `TRELLIS_HOST` | `127.0.0.1` | HTTP server host |
 | `TRELLIS_PORT` | `17317` | HTTP server port |
 | `TRELLIS_ALLOW_NO_AUTH` | `false` | Disable auth (local dev only) |
-| `TRELLIS_DATA_DIR` | `~/.trellis` | Where project indexes are stored |
+| `TRELLIS_DATA_DIR` | `~/.trellis` | Project registry, notes, sync status (indexes live in `<repo>/.code-graph/`) |
 | `FASTMCP_LOG_LEVEL` | `ERROR` | MCP server log level |
+
+[`.env.example`](.env.example) lists every variable. When running from source you can copy it to `.env`.
 
 ## Troubleshooting
 
@@ -316,22 +327,8 @@ pkill -f code-graph-mcp              # macOS/Linux
 **"No call edges / 0 callers"**
 code-graph-mcp's incremental indexing may wipe custom call edges. The server auto-restores them. Force a rebuild:
 ```bash
-trellis_sync(project_id="my-project")
+python server.py sync /path/to/repo --project-id my-project
 ```
-
-## Manual Evaluation
-
-A standalone evaluation utility lives in `eval/` (gitignored, local-only). It runs a proxy + web UI for manually testing token usage, recall speed, and blast radius with the `tui.image-editor` scenarios.
-
-The `tui-image-editor-fixture/` directory inside this repo is a test fixture used only by Trellis tests; it is not the repo the agent should edit during evaluation. The real repo is wherever you cloned `tui.image-editor` (e.g. `~/repos/tui.image-editor`).
-
-```bash
-cd eval
-pip install -r requirements.txt
-python run_eval.py
-```
-
-Open `http://127.0.0.1:17417`, select a test case, and follow the on-screen setup instructions to point your coding agent through the proxy. See `eval/README.md` for details.
 
 ## License
 

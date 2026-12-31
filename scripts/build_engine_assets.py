@@ -78,19 +78,19 @@ def get_version() -> str:
     return match.group(1)
 
 
-def pinned_engine_sha() -> str:
+def pinned_engine_sha(repo_root: Path = REPO_ROOT) -> str:
     """Resolve the engine commit pinned by the superproject's gitlink.
 
     Fails loudly if the submodule is not checked out.
     """
-    if not (SUBMODULE / "Cargo.toml").exists():
+    if not (repo_root / "third_party" / "code-graph-mcp" / "Cargo.toml").exists():
         sys.exit(
             "[FAIL] third_party/code-graph-mcp is not checked out. "
             "Run: git submodule update --init"
         )
     result = subprocess.run(
         ["git", "rev-parse", "HEAD:third_party/code-graph-mcp"],
-        cwd=REPO_ROOT,
+        cwd=repo_root,
         text=True,
         capture_output=True,
     )
@@ -100,6 +100,50 @@ def pinned_engine_sha() -> str:
             "'git rev-parse HEAD:third_party/code-graph-mcp':\n" + result.stderr
         )
     return result.stdout.strip()
+
+
+def engine_pin_problems(submodule: Path, expected_sha: str) -> tuple[list[str], list[str]]:
+    """Compare the engine checkout with expected_sha: (errors, warnings).
+
+    A modified Cargo.lock is only a warning: build_bridge.py edits it on every
+    build (its `cargo update -p ...` security updates).
+    """
+    head = run(["git", "rev-parse", "HEAD"], cwd=submodule).stdout.strip()
+    errors = []
+    if head != expected_sha:
+        errors.append(f"checked out at {head}, expected {expected_sha}")
+    status = run(["git", "status", "--porcelain"], cwd=submodule).stdout.splitlines()
+    lock_changed = " M Cargo.lock" in status
+    changed = [line for line in status if line != " M Cargo.lock"]
+    if changed:
+        listed = "; ".join(line.strip() for line in changed[:5])
+        errors.append(f"{len(changed)} uncommitted change(s): {listed}")
+    warnings = []
+    if lock_changed:
+        warnings.append("Cargo.lock differs from the commit (build_bridge.py updates it)")
+    return errors, warnings
+
+
+def require_pinned_engine(allow_unpinned: bool = False, repo_root: Path = REPO_ROOT) -> str:
+    """Return the pinned engine commit; exit if the checkout is not exactly it.
+
+    allow_unpinned turns the exit into a warning.
+    """
+    pinned = pinned_engine_sha(repo_root)
+    submodule = repo_root / "third_party" / "code-graph-mcp"
+    errors, warnings = engine_pin_problems(submodule, pinned)
+    for warning in warnings:
+        print(f"[WARN] engine checkout: {warning}")
+    if errors and not allow_unpinned:
+        sys.exit(
+            "[FAIL] third_party/code-graph-mcp is not the pinned engine:\n  "
+            + "\n  ".join(errors)
+            + "\nRestore it with: git submodule update --init\n"
+            "or pass --allow-unpinned-engine to build it anyway."
+        )
+    for error in errors:
+        print(f"[WARN] UNPINNED ENGINE (--allow-unpinned-engine): {error}")
+    return pinned
 
 
 def docker_run(script: str) -> None:
@@ -265,9 +309,15 @@ def main() -> None:
         action="store_true",
         help="with --publish: overwrite assets that already exist on the release",
     )
+    parser.add_argument(
+        "--allow-unpinned-engine",
+        action="store_true",
+        help="warn instead of failing when the engine checkout differs from the "
+        "commit recorded in this repository, or has local changes",
+    )
     args = parser.parse_args()
 
-    sha = pinned_engine_sha()
+    sha = require_pinned_engine(args.allow_unpinned_engine)
     version = get_version()
     tag = f"v{version}"
     print(f"[BUILD] engine SHA (pinned): {sha}")

@@ -49,6 +49,29 @@ def glob_to_regex(pattern: str) -> "re.Pattern[str]":
     return re.compile("(?:^|/)" + "".join(body) + "(?:/.*)?$")
 
 
+def _list_entry(line: str) -> str:
+    """The entry on one line of a "### Files" / "### Dependencies" list.
+
+    The bullet is optional. Returns "" for lines that are not entries: blank
+    lines, rules, code fences, headings, comments and plain sentences.
+    """
+    if line.startswith(("```", "~~~", "#", "<!--")) or not line.strip("-"):
+        return ""
+    bullet = re.match(r"-\s*|[*+]\s+", line)
+    entry = (line[bullet.end() :] if bullet else line).strip().strip("`")
+    if not bullet and " " in entry and entry[-1] in ".:":
+        return ""
+    return entry
+
+
+def violates_must_not(constraint: str, source: str) -> bool:
+    """Does `source` contain the text a "... must not X" constraint forbids?"""
+    _, found, forbidden = constraint.lower().rpartition("must not")
+    forbidden = forbidden.strip()
+    # Nothing (or only punctuation) after "must not" would match any source.
+    return bool(found and re.search(r"\w", forbidden)) and forbidden in source.lower()
+
+
 # spec path -> ((mtime_ns, size), features)
 _spec_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, "FeatureSpec"]]] = {}
 
@@ -129,7 +152,8 @@ class ProjectContextParser:
         a feature heading ends the current feature, so sections like
         "## Overview" or "## How It Works" can hold general project info
         without polluting feature data. Feature fields can also be written as
-        bullet props ("- **Files**: a, b") in addition to "### Files" sections.
+        bullet props ("- **Files**: a, b") in addition to "### Files" sections,
+        whose entries may be bulleted or plain lines.
 
         Canonical format:
         ## Feature: Authentication
@@ -248,16 +272,13 @@ class ProjectContextParser:
                     add_decision_line(current_feature, f"- {value}")
                 continue
 
-            # Constraints under decisions (must be checked before decision entries)
-            if (
-                current_decision
-                and line_stripped.startswith("-")
-                and "constraint:" in line_stripped.lower()
-            ):
-                constraint = re.sub(
-                    r"-\s*constraint:\s*", "", line_stripped, flags=re.IGNORECASE
-                ).strip()
-                current_decision.constraints.append(constraint)
+            # Constraints under decisions: "- Constraint: ..." bullets only, so a
+            # decision that merely mentions "constraint:" stays a decision.
+            constraint = re.match(
+                r"-\s*\**constraint:\**\s*(.*)$", line_stripped, re.IGNORECASE
+            )
+            if current_decision and constraint:
+                current_decision.constraints.append(constraint.group(1))
                 continue
 
             # Decisions
@@ -272,21 +293,20 @@ class ProjectContextParser:
                 continue
 
             # File patterns
-            if current_section in (
-                "files",
-                "file patterns",
-            ) and line_stripped.startswith("-"):
-                pattern = line_stripped.replace("-", "", 1).strip().strip("`")
+            if current_section in ("files", "file patterns"):
+                pattern = _list_entry(line_stripped)
                 if pattern:
                     current_feature.file_patterns.append(pattern)
                 continue
 
             # Dependencies
-            if current_section == "dependencies" and line_stripped.startswith("-"):
-                dep = line_stripped.replace("-", "", 1).strip()
+            if current_section == "dependencies":
+                dep = _list_entry(line_stripped)
                 if dep.startswith("Feature:"):
                     dep = dep.replace("Feature:", "").strip()
-                current_feature.dependencies.append(dep)
+                bulleted = line_stripped.startswith("-")
+                if dep and (bulleted or dep.lower() not in ("none", "n/a")):
+                    current_feature.dependencies.append(dep)
                 continue
 
             # Description (before any section, non-empty, not a list item)
@@ -399,12 +419,10 @@ class FeatureImpactAnalyzer:
         source_code = node.get("source", "")
         for constraint in feature.constraints:
             # Simple constraint checking - can be extended
-            if "must not" in constraint.lower():
-                forbidden = constraint.lower().split("must not")[-1].strip()
-                if forbidden in source_code.lower():
-                    warnings.append(
-                        f"DIVERGENCE: Function may violate constraint: {constraint}"
-                    )
+            if violates_must_not(constraint, source_code):
+                warnings.append(
+                    f"DIVERGENCE: Function may violate constraint: {constraint}"
+                )
 
         # Check if feature is marked deprecated
         if feature.status == "deprecated":

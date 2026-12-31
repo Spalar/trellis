@@ -45,23 +45,18 @@ import time
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import build_engine_assets as engine_assets  # noqa: E402
+
 
 def get_version() -> str:
-    """Read version from server.py or fall back to package version."""
-    server_path = Path(__file__).parent.parent / "server.py"
-    text = server_path.read_text()
-    for line in text.splitlines():
-        if "VERSION" in line and "=" in line:
-            # Extract quoted version string
-            start = line.find('"') + 1
-            end = line.find('"', start)
-            if start > 0 and end > start:
-                return line[start:end]
-    return "0.2.0"
+    """Read VERSION from server.py; exits if it cannot be found."""
+    return engine_assets.get_version()
 
 
 def get_code_graph_info() -> tuple[str, str]:
-    """Return pinned (commit_hash, version) for code-graph-mcp submodule."""
+    """Return the checked-out (commit_hash, version) of the code-graph-mcp submodule."""
     root = Path(__file__).parent.parent
     source_dir = root / "third_party" / "code-graph-mcp"
 
@@ -163,7 +158,7 @@ def get_release_name(version: str) -> str:
     return f"trellis-v{version}-{system}-{machine}"
 
 
-def run_security_scan(expected_hash: str) -> None:
+def run_security_scan(expected_hash: str, allow_unpinned: bool = False) -> None:
     """Run security scan on code-graph-mcp before building release."""
     print("[SEC] Running security scan")
 
@@ -177,6 +172,7 @@ def run_security_scan(expected_hash: str) -> None:
             str(scan_script),
             "--expected-hash",
             expected_hash,
+            *(["--allow-unpinned-engine"] if allow_unpinned else []),
         ],
         capture_output=True,
         text=True,
@@ -306,7 +302,11 @@ def zip_release(source_dir: Path, zip_path: Path, archive_root: str) -> None:
 
 
 def remove_directory_safely(path: Path) -> None:
-    """Remove a directory, retrying on locked files on Windows."""
+    """Remove a directory, clearing read-only flags on the way.
+
+    Raises PermissionError when files in it are locked, like the other file
+    operations, so _with_lock_retry and main() handle both the same way.
+    """
     if not path.exists():
         return
 
@@ -326,9 +326,23 @@ def remove_directory_safely(path: Path) -> None:
 
     shutil.rmtree(path, onerror=onerror)
     if path.exists():
-        raise RuntimeError(
+        raise PermissionError(
             f"Could not remove {path} (files may be locked by another process)"
         )
+
+
+def replace_directory(source: Path, target: Path) -> None:
+    """Copy source to target, replacing it without leaving it half deleted.
+
+    The rename either moves the whole old folder aside or fails with
+    PermissionError while a file in it is in use, leaving it untouched.
+    """
+    old = target.with_name(target.name + ".old")
+    if target.exists():
+        remove_directory_safely(old)
+        os.replace(target, old)
+    shutil.copytree(source, target)
+    remove_directory_safely(old)
 
 
 def _with_lock_retry(description: str, operation) -> None:
@@ -392,9 +406,7 @@ def deploy_to_dist(out_dir: Path, dist_dir: Path, release_name: str) -> None:
         def _copy() -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             if kind == "dir":
-                if target.exists():
-                    remove_directory_safely(target)
-                shutil.copytree(source, target)
+                replace_directory(source, target)
             else:
                 shutil.copy2(source, target)
 
@@ -414,6 +426,12 @@ def main() -> None:
         help="After a successful build, copy the artifacts into dist/ "
         "(fails if trellis.exe is running from dist/)",
     )
+    parser.add_argument(
+        "--allow-unpinned-engine",
+        action="store_true",
+        help="warn instead of failing when the engine checkout differs from the "
+        "commit recorded in this repository, or has local changes",
+    )
     args = parser.parse_args()
 
     version = get_version()
@@ -427,11 +445,11 @@ def main() -> None:
     print(f"[BUILD] Building Trellis release {release_name}")
 
     # Verify code-graph-mcp binary is built from the pinned submodule
-    pinned_commit, pinned_version = get_code_graph_info()
+    pinned_commit = engine_assets.require_pinned_engine(args.allow_unpinned_engine)
     verify_code_graph_binary()
 
     # Run security scan before release
-    run_security_scan(pinned_commit)
+    run_security_scan(pinned_commit, args.allow_unpinned_engine)
 
     # Clean previous build output so we don't package stale files
     out_dir.mkdir(parents=True, exist_ok=True)

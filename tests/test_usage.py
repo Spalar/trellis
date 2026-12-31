@@ -57,6 +57,7 @@ def test_get_usage_defaults_on_missing_file(data_dir):
         "total_calls": 0,
         "calls_by_tool": {},
         "errors": {},
+        "chars_by_tool": {},
         "first_call_at": None,
         "last_call_at": None,
         "last_calls": [],

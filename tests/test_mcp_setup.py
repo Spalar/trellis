@@ -6,6 +6,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 _MODULE_PATH = Path(__file__).parent.parent / "scripts" / "mcp_setup.py"
 _spec = importlib.util.spec_from_file_location("mcp_setup", _MODULE_PATH)
 mcp_setup = importlib.util.module_from_spec(_spec)
@@ -51,9 +53,43 @@ def test_merge_vscode_style():
     assert config["inputs"] == []
 
 
-def test_merge_invalid_existing_json_starts_fresh():
-    out = mcp_setup.merge_mcp_servers_json("{not json", "trellis-core", STDIO_ENTRY)
-    assert "trellis-core" in json.loads(out)["mcpServers"]
+@pytest.mark.parametrize("text", ["{not json", '{"mcpServers": {', "[1]", '{"mcpServers": []}'])
+def test_merge_refuses_config_it_cannot_parse(text):
+    with pytest.raises(mcp_setup.ConfigParseError):
+        mcp_setup.merge_mcp_servers_json(text, "trellis-core", STDIO_ENTRY)
+
+
+@pytest.mark.parametrize("text", [None, "", "\ufeff \n", '{"mcpServers": null}'])
+def test_merge_accepts_empty_config(text):
+    out = mcp_setup.merge_mcp_servers_json(text, "trellis-core", STDIO_ENTRY)
+    assert list(json.loads(out)["mcpServers"]) == ["trellis-core"]
+
+
+JSONC_CONFIG = r"""{
+  // servers I use, "quoted"
+  "servers": {
+    /* multi
+       line */
+    "other": {
+      "url": "http://example.test/a//b", // trailing note
+      "args": ["C:\\dir\\", "a,]", "/* kept */", "say \"hi\" // kept",],
+    },
+  },
+}
+"""
+
+
+@pytest.mark.parametrize("prefix", ["", "\ufeff"])
+def test_merge_reads_jsonc_and_keeps_strings(prefix):
+    out = mcp_setup.merge_mcp_servers_json(
+        prefix + JSONC_CONFIG, "trellis-core", STDIO_ENTRY, vscode_style=True
+    )
+    servers = json.loads(out)["servers"]
+    assert servers["other"] == {
+        "url": "http://example.test/a//b",
+        "args": ["C:\\dir\\", "a,]", "/* kept */", 'say "hi" // kept'],
+    }
+    assert servers["trellis-core"]["command"] == STDIO_ENTRY["command"]
 
 
 # === Codex TOML ===
@@ -166,9 +202,45 @@ def test_bundled_extra_env_survives_generate(tmp_path, monkeypatch):
 def test_write_config_backs_up_existing(tmp_path):
     path = tmp_path / "mcp.json"
     path.write_text('{"old": true}', encoding="utf-8")
-    mcp_setup.write_config(path, '{"new": true}')
+    backup = mcp_setup.write_config(path, '{"new": true}')
     assert path.read_text(encoding="utf-8") == '{"new": true}'
-    assert (tmp_path / "mcp.json.bak").read_text(encoding="utf-8") == '{"old": true}'
+    assert backup.name.startswith("mcp.json.") and backup.suffix == ".bak"
+    assert backup.read_text(encoding="utf-8") == '{"old": true}'
+
+
+def test_write_config_never_overwrites_a_backup(tmp_path):
+    path = tmp_path / "mcp.json"
+    for text in ("one", "two", "three"):
+        mcp_setup.write_config(path, text)
+    assert sorted(p.read_text(encoding="utf-8") for p in tmp_path.glob("*.bak")) == ["one", "two"]
+
+
+def _write_vscode(tmp_path, monkeypatch, original: bytes):
+    config = tmp_path / ".vscode" / "mcp.json"
+    config.parent.mkdir()
+    config.write_bytes(original)
+    monkeypatch.chdir(tmp_path)
+    rc = mcp_setup.main(["--client", "vscode", "--transport", "http", "--write"])
+    return rc, config
+
+
+def test_main_write_merges_bom_jsonc_file(tmp_path, monkeypatch):
+    original = b"\xef\xbb\xbf" + JSONC_CONFIG.encode()
+    rc, config = _write_vscode(tmp_path, monkeypatch, original)
+    assert rc == 0
+    assert set(json.loads(config.read_text(encoding="utf-8"))["servers"]) == {"other", "trellis-core"}
+    assert [p.read_bytes() for p in config.parent.glob("*.bak")] == [original]
+
+
+@pytest.mark.parametrize("original", [b'{"servers": {"other": {}', "{}".encode("utf-16")])
+def test_main_write_leaves_unparseable_file_alone(tmp_path, monkeypatch, capsys, original):
+    rc, config = _write_vscode(tmp_path, monkeypatch, original)
+    assert rc == 1
+    assert config.read_bytes() == original
+    assert [p.name for p in config.parent.iterdir()] == ["mcp.json"]
+    captured = capsys.readouterr()
+    assert "left unchanged" in captured.err
+    assert "trellis-core" in captured.out
 
 
 # === claude-code CLI equivalent ===

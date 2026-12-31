@@ -7,9 +7,9 @@ This file documents the exact versions of external dependencies that Trellis shi
 | Property | Value |
 |----------|-------|
 | Repository | https://github.com/Spalar/code-graph-mcp.git |
-| Pinned Commit | `f0433b19609e1f2867f077b0fef98078290f21dc` |
-| Version | `0.17.3` |
-| Last Security Review | 2026-07-01 |
+| Pinned Commit | `b5311e0bacad9d09f1190f7578f9ca4aacb4edfd` |
+| Version | `0.205.0` |
+| Last Security Review | 2026-12-31, with the upgrade to 0.205.0: `scripts/security_scan.py` (source patterns and `cargo audit`) passed; the upstream diff was not read by hand |
 
 ### Why This Version
 
@@ -38,7 +38,7 @@ code-graph-mcp is a critical dependency: it parses source code and builds the SQ
 
 4. Update this file with the new commit hash and version.
 
-5. Run Trellis tests end-to-end before releasing.
+5. Run Trellis tests end-to-end, then commit the submodule change before releasing: the release scripts and `security_scan.py` compare the checkout with the commit recorded at `HEAD`, and fail when it differs or has local changes (`--allow-unpinned-engine` turns that into a warning).
 
 ### Security Review Checklist
 
@@ -56,11 +56,13 @@ code-graph-mcp is a critical dependency: it parses source code and builds the SQ
 
 ### Security Patches Applied at Build Time
 
-The upstream `Cargo.lock` at the pinned commit contains transitive dependencies with known security advisories. Trellis applies compatible security updates at build time without modifying the upstream submodule commit:
+Some build paths update a list of transitive dependencies to their latest compatible versions before compiling. Each crate was added to the list for a security advisory at the time; the pinned `Cargo.lock` may since have caught up. The updates change `Cargo.lock` in the working tree, not the pinned commit:
 
 ```bash
 cargo update -p quinn-proto      # RUSTSEC-2026-0185
+cargo update -p rustls
 cargo update -p rustls-webpki    # RUSTSEC-2026-0049, RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104
+cargo update -p crossbeam-epoch
 cargo update -p tar              # RUSTSEC-2026-0067, RUSTSEC-2026-0068
 cargo update -p paste            # RUSTSEC-2024-0436 (unmaintained)
 cargo update -p anyhow           # RUSTSEC-2026-0190
@@ -68,7 +70,15 @@ cargo update -p memmap2          # RUSTSEC-2026-0186
 cargo update -p rand             # RUSTSEC-2026-0097
 ```
 
-These updates are applied automatically by `scripts/build_bridge.py` and verified by `scripts/security_scan.py`.
+Which builds apply them:
+
+| Build | Updates applied |
+|-------|-----------------|
+| `scripts/build_bridge.py` (engine in the Windows release and local `bin/`) | Yes |
+| `Dockerfile` | Yes, but a failed update is ignored. That includes a crate `Cargo.lock` holds in several versions (`rand` at the pinned commit), which only `build_bridge.py` handles |
+| `scripts/build_engine_assets.py` (Linux engine assets, `.deb` and `.tar.gz`) | No. It builds with `--locked`, from `Cargo.lock` as checked out |
+
+`scripts/security_scan.py` runs `cargo audit` on `Cargo.lock` as it is in the working tree at that moment: with the updates if `build_bridge.py` ran before, without them on a clean checkout.
 
 ### Offline Build
 

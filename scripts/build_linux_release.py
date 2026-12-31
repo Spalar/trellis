@@ -35,6 +35,8 @@ Usage:
 Docker context: uses $DOCKER_CONTEXT if set; otherwise the CLI's current one.
 For Rancher Desktop with the Docker CLI pointed at Docker Desktop, run with
 DOCKER_CONTEXT=default.
+
+Needs Python 3.11+ to run (Trellis itself supports 3.10+).
 """
 
 from __future__ import annotations
@@ -44,8 +46,12 @@ import hashlib
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit("[FAIL] build_linux_release.py needs Python 3.11+ (tomllib)")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
@@ -322,13 +328,17 @@ def main() -> None:
     parser.add_argument("--arch", choices=ARCHES, action="append", help="build only this architecture (repeatable)")
     parser.add_argument("--skip-engine", action="store_true", help="reuse the engine binaries in out/engine/")
     parser.add_argument("--skip-smoke", action="store_true", help="build and package without the install tests")
+    parser.add_argument(
+        "--allow-unpinned-engine", action="store_true",
+        help="warn instead of failing when the engine checkout differs from the pinned commit or has local changes",
+    )
     args = parser.parse_args()
     arches = args.arch or list(ARCHES)
 
     version = build_release.get_version()
-    commit, _ = build_release.get_code_graph_info()
+    commit = engine_assets.require_pinned_engine(args.allow_unpinned_engine)
     print(f"[BUILD] Trellis v{version} for linux/{', linux/'.join(arches)}; engine @ {commit[:12]}")
-    build_release.run_security_scan(commit)
+    build_release.run_security_scan(commit, args.allow_unpinned_engine)
     ensure_docker(arches)
 
     if not args.skip_engine:

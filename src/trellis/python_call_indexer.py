@@ -209,12 +209,16 @@ class _FileParser:
             return None
         if len(chain) == 2 and chain[0] in ("self", "cls"):
             return ("self", chain[1])
+        if any(chain[0] in nested or chain[0] in local for *_, nested, local in self.func_stack):
+            return None  # a parameter or local variable, not an imported module
         return ("chain", chain)
 
 
 def _local_names(func: ast.AST) -> Set[str]:
-    """Parameters and names assigned in a function body (imports excluded).
+    """Parameters and names assigned in a function body.
 
+    A name the function also imports is left out, so the `except ImportError:
+    mod = None` fallback does not hide the import.
     Nested function and class bodies are skipped: their locals are their own.
     """
     args = func.args
@@ -223,6 +227,7 @@ def _local_names(func: ast.AST) -> Set[str]:
         for a in args.posonlyargs + args.args + args.kwonlyargs + [args.vararg, args.kwarg]
         if a is not None
     }
+    imported: Set[str] = set()
     stack = list(func.body)
     while stack:
         node = stack.pop()
@@ -232,8 +237,10 @@ def _local_names(func: ast.AST) -> Set[str]:
             names.add(node.id)
         elif isinstance(node, ast.ExceptHandler) and node.name:
             names.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported.update(a.asname or a.name.split(".")[0] for a in node.names)
         stack.extend(ast.iter_child_nodes(node))
-    return names
+    return names - imported
 
 
 def _def_line(node: ast.AST) -> int:

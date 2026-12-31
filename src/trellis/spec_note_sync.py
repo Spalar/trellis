@@ -13,19 +13,54 @@ Rules:
 
 from __future__ import annotations
 
+import hashlib
 import re
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 AUTO_MARKER = "<!-- auto-generated from project.md; edit project.md, not this note -->"
 
 
+def _slug(feature_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", feature_name.lower()).strip("-")
+
+
+def _hashed_note_id(feature_name: str) -> str:
+    """Note id made unique by a short hash of the exact feature name."""
+    digest = hashlib.sha1(feature_name.encode("utf-8")).hexdigest()[:8]
+    return "-".join(filter(None, ("feature", _slug(feature_name), digest)))
+
+
 def feature_note_id(feature_name: str) -> str:
-    """Canonical note id for a feature: 'Mask Tool' -> 'feature-mask-tool'."""
-    slug = re.sub(r"[^a-z0-9]+", "-", feature_name.lower()).strip("-")
-    return f"feature-{slug}"
+    """Canonical note id for a feature: 'Mask Tool' -> 'feature-mask-tool'.
+
+    A name with no ASCII letters or digits gets a hash instead of a slug.
+    """
+    slug = _slug(feature_name)
+    return f"feature-{slug}" if slug else _hashed_note_id(feature_name)
 
 
-def _render_note(feature: Any) -> str:
+def _note_ids(names: List[str], graph: Any) -> Dict[str, str]:
+    """Feature name -> note id, unique within the spec.
+
+    When several names share a slug ('C++ Core', 'C Core'), one keeps the
+    plain id: the feature the existing note is titled for, else the first
+    without a hashed note. The others get a hashed id, and keep it.
+    """
+    groups: Dict[str, List[str]] = {}
+    for name in names:
+        groups.setdefault(feature_note_id(name), []).append(name)
+    ids: Dict[str, str] = {}
+    for plain_id, group in groups.items():
+        plain = graph.get_note(plain_id)
+        title = plain.title if plain else ""
+        free = [n for n in group if graph.get_note(_hashed_note_id(n)) is None]
+        owner = next((n for n in group if title == f"Feature: {n}"), free[0] if free else None)
+        for name in group:
+            ids[name] = plain_id if name == owner else _hashed_note_id(name)
+    return ids
+
+
+def _render_note(feature: Any, note_ids: Dict[str, str]) -> str:
     lines = [
         AUTO_MARKER,
         "",
@@ -52,7 +87,7 @@ def _render_note(feature: Any) -> str:
     if feature.dependencies:
         lines += ["## Dependencies", ""]
         for dep in feature.dependencies:
-            lines.append(f"- [[{feature_note_id(dep)}]]")
+            lines.append(f"- [[{note_ids.get(dep) or feature_note_id(dep)}]]")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -71,11 +106,12 @@ def sync_feature_notes(project_path: str) -> Dict[str, Any]:
         return {"features": 0, "created": 0, "updated": 0, "skipped_agent_authored": 0}
 
     graph = NoteGraph(str(project_path))
+    note_ids = _note_ids(list(features), graph)
     created = updated = skipped = 0
 
     for name, feature in features.items():
-        note_id = feature_note_id(name)
-        content = _render_note(feature)
+        note_id = note_ids[name]
+        content = _render_note(feature, note_ids)
         existing = graph.get_note(note_id)
 
         if existing is None:

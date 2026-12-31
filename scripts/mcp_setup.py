@@ -2,7 +2,7 @@
 
 Single entry point for wiring Trellis into any MCP client: picks the correct
 config file for the OS, builds the stdio or HTTP server entry, and either
-prints it or merges it into the client's config (with a .bak backup).
+prints it or merges it into the client's config (with a timestamped .bak backup).
 
 Usage:
     python scripts/mcp_setup.py                      # interactive
@@ -16,7 +16,10 @@ import argparse
 import json
 import os
 import platform
+import re
+import shutil
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -211,22 +214,55 @@ def build_linking_kit(os_name: str, stdio_entry: Optional[Dict], http_url: str) 
 # ------------------------------------------------------------------
 
 
+class ConfigParseError(ValueError):
+    """An existing client config cannot be read, so it must not be rewritten."""
+
+
+_JSON_STRING = r'"(?:\\.|[^"\\])*"'
+_COMMENT_OR_STRING = re.compile(_JSON_STRING + r"|//[^\n]*|/\*.*?\*/", re.DOTALL)
+_TRAILING_COMMA_OR_STRING = re.compile(_JSON_STRING + r"|,(?=\s*[}\]])", re.DOTALL)
+
+
+def parse_json_config(text: Optional[str]) -> Dict:
+    """Parse a client config: JSON, or JSONC (comments, trailing commas), BOM allowed.
+
+    Raises ConfigParseError when the text is neither, or is not an object.
+    """
+    text = (text or "").lstrip("\ufeff")
+    if not text.strip():
+        return {}
+    try:
+        config = json.loads(text)
+    except json.JSONDecodeError:
+        # The patterns also match whole strings, which are kept as they are, so
+        # "http://..." or ",]" inside a string is never touched.
+        text = _COMMENT_OR_STRING.sub(lambda m: m[0] if m[0][0] == '"' else " ", text)
+        text = _TRAILING_COMMA_OR_STRING.sub(lambda m: m[0] if m[0][0] == '"' else "", text)
+        try:
+            config = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ConfigParseError(f"not valid JSON or JSONC: {e}") from e
+    if not isinstance(config, dict):
+        raise ConfigParseError("the top level is not a JSON object")
+    return config
+
+
 def merge_mcp_servers_json(
     existing_text: Optional[str], server_key: str, entry: Dict, vscode_style: bool = False
 ) -> str:
-    """Merge/replace the server entry in an mcpServers-style JSON config."""
-    try:
-        config = json.loads(existing_text) if existing_text else {}
-    except json.JSONDecodeError:
-        config = {}
+    """Merge/replace the server entry in an mcpServers-style JSON config.
 
+    Raises ConfigParseError instead of dropping content it cannot parse.
+    """
+    config = parse_json_config(existing_text)
+    section = "servers" if vscode_style else "mcpServers"
+    if config.get(section) is None:
+        config[section] = {}
+    if not isinstance(config[section], dict):
+        raise ConfigParseError(f'"{section}" is not a JSON object')
+    config[section][server_key] = entry
     if vscode_style:
-        servers = config.setdefault("servers", {})
-        servers[server_key] = entry
         config.setdefault("inputs", [])
-    else:
-        servers = config.setdefault("mcpServers", {})
-        servers[server_key] = entry
     return json.dumps(config, indent=2) + "\n"
 
 
@@ -270,8 +306,14 @@ def merge_codex_toml(existing_text: Optional[str], section: str) -> str:
 # ------------------------------------------------------------------
 
 
-def generate(client_key: str, transport: str, os_name: str, scope: str, entry: Dict) -> Tuple[Path, str]:
-    """Return (config path, new file content) for the given client."""
+def generate(
+    client_key: str, transport: str, os_name: str, scope: str, entry: Dict, merge: bool = True
+) -> Tuple[Path, str]:
+    """Return (config path, new file content) for the given client.
+
+    With merge=False the existing file is ignored: only the Trellis entry.
+    Raises ConfigParseError when the existing file cannot be parsed.
+    """
     client = CLIENTS[client_key]
     path = client["path"](os_name, scope)
     include_cwd = client_key in ("vscode", "kimi-code")
@@ -285,7 +327,10 @@ def generate(client_key: str, transport: str, os_name: str, scope: str, entry: D
         # VS Code requires an explicit transport for non-stdio servers
         entry = dict(entry, type="http")
 
-    existing = path.read_text(encoding="utf-8") if path.exists() else None
+    try:
+        existing = path.read_text(encoding="utf-8-sig") if merge and path.exists() else None
+    except UnicodeDecodeError as e:
+        raise ConfigParseError(f"not UTF-8 text: {e}") from e
     if client["kind"] == "codex-toml":
         content = merge_codex_toml(existing, build_codex_toml_section(entry))
     else:
@@ -305,12 +350,23 @@ def claude_code_command(transport: str, entry: Dict) -> str:
     return f"claude mcp add {SERVER_NAME} {env_flags} -- {entry['command']} {args}".strip()
 
 
-def write_config(path: Path, content: str) -> None:
+def write_config(path: Path, content: str) -> Optional[Path]:
+    """Write the config; return the backup of the previous file, if there was one.
+
+    Backups are byte copies named <file>.<timestamp>.bak and never overwritten.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
     if path.exists():
-        backup = path.with_suffix(path.suffix + ".bak")
-        backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.{stamp}.bak")
+        count = 1
+        while backup.exists():
+            count += 1
+            backup = path.with_name(f"{path.name}.{stamp}-{count}.bak")
+        shutil.copy2(path, backup)
     path.write_text(content, encoding="utf-8")
+    return backup
 
 
 # ------------------------------------------------------------------
@@ -431,6 +487,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\nRestart your MCP client to pick up the new server.")
         return 0
 
+    exit_code = 0
     for client_key in client_keys:
         client = CLIENTS[client_key]
         if args.scope:
@@ -450,16 +507,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(claude_code_command(transport, entry))
             continue
 
-        path, content = generate(client_key, transport, os_name, scope, dict(entry))
-        if args.write and not args.print_only:
-            write_config(path, content)
+        writing = args.write and not args.print_only
+        try:
+            path, content = generate(client_key, transport, os_name, scope, dict(entry))
+        except ConfigParseError as e:
+            path, content = generate(client_key, transport, os_name, scope, dict(entry), merge=False)
+            print(
+                f"\nerror: cannot merge into {path}: {e}\n"
+                "The file was left unchanged. Fix it and re-run, or add this entry by hand:",
+                file=sys.stderr,
+            )
+            print(content)
+            if writing:
+                exit_code = 1
+            continue
+        if writing:
+            backup = write_config(path, content)
             print(f"\n=== {client['name']} ({scope}) => written to {path} ===")
+            if backup:
+                print(f"Previous file kept as {backup} (comments are not carried over)")
         else:
             print(f"\n=== {client['name']} ({scope}) => {path} ===")
         print(content)
 
-    print("\nRestart your MCP client to pick up the new server.")
-    return 0
+    if exit_code == 0:
+        print("\nRestart your MCP client to pick up the new server.")
+    return exit_code
 
 
 if __name__ == "__main__":

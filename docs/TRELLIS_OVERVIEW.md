@@ -225,7 +225,7 @@ flowchart TB
 
 - Point Trellis to a repository.
 - The Code Graph Engine parses the codebase and builds the graph database.
-- Knowledge notes are stored in the project-local `.trellis/notes/` directory.
+- Knowledge notes are stored in the Trellis data directory (`~/.trellis/projects/<repo name>/.trellis/notes/`).
 
 ### 3. Explore the Graph
 

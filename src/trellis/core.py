@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import difflib
 import hmac
+import importlib
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sys
 from collections import OrderedDict
@@ -23,6 +25,8 @@ from typing import TYPE_CHECKING, Any, Dict
 from urllib.parse import parse_qs, urlsplit
 
 from spec_manager import SpecManager
+
+from src.trellis import ui_ticket
 
 if TYPE_CHECKING:
     from src.trellis import CodeGraphBridge
@@ -43,28 +47,99 @@ MAX_CODE_CONTENT_CHARS = 4000
 MAX_NOTE_CONTENT_CHARS = 2000
 
 
+_MIN_LIST_ITEMS = 5  # a trimmed list keeps at least this many entries
+_MIN_STRING_CHARS = 500  # a clipped string keeps at least this much
+_TRIM_NOTE_CHARS = 700  # room kept for the "_trimmed" note itself
+_NARROW_HINT = (
+    "Narrow the query (a specific module_path, feature_name or function_path, "
+    "or a lower limit) to see the rest; TRELLIS_MAX_RESPONSE_CHARS raises the budget."
+)
+
+
+def _compact(payload: Any) -> str:
+    return json.dumps(payload, separators=(",", ":"), default=str)
+
+
 def dump_json(payload: Any) -> str:
-    """Serialize a tool response as compact JSON with a hard size budget.
+    """Serialize a tool response as compact JSON within MAX_RESPONSE_CHARS.
 
     Compact separators avoid the ~30-50% token overhead of pretty-printing.
-    Payloads beyond MAX_RESPONSE_CHARS are replaced with an actionable error
-    so agents narrow the query instead of receiving a context-filling dump.
+    An oversized dict payload is trimmed, not refused: the longest lists
+    lose entries from the tail (tools list best-first), then the longest
+    strings are clipped. Scalars and every key stay, and a "_trimmed" entry
+    says what was shortened ('callers': '120 of 900') and how to narrow.
+    Only a payload that still does not fit becomes a response_too_large error.
     """
-    text = json.dumps(payload, separators=(",", ":"), default=str)
-    if len(text) > MAX_RESPONSE_CHARS:
-        return json.dumps(
-            {
-                "error": "response_too_large",
-                "size_chars": len(text),
-                "limit_chars": MAX_RESPONSE_CHARS,
-                "hint": (
-                    "Narrow the query: use a specific module_path, feature_name, "
-                    "or function_path, or lower result limits. Raise "
-                    "TRELLIS_MAX_RESPONSE_CHARS only if you really need more."
-                ),
-            }
-        )
-    return text
+    text = _compact(payload)
+    if len(text) <= MAX_RESPONSE_CHARS:
+        return text
+    trimmed = _fit_to_budget(json.loads(text), len(text))
+    if trimmed is not None:
+        return trimmed
+    return json.dumps(
+        {
+            "error": "response_too_large",
+            "size_chars": len(text),
+            "limit_chars": MAX_RESPONSE_CHARS,
+            "hint": _NARROW_HINT,
+        }
+    )
+
+
+def _walk(value: Any, path: str = ""):
+    """Yield (path, container, key, child) for every list and string below value."""
+    items = value.items() if isinstance(value, dict) else enumerate(value)
+    for key, child in items:
+        child_path = f"{path}.{key}" if path else str(key)
+        if isinstance(child, (list, str)):
+            yield child_path, value, key, child
+        if isinstance(child, (dict, list)):
+            yield from _walk(child, child_path)
+
+
+def _fit_to_budget(data: Any, size: int) -> "str | None":
+    """Shorten lists, then strings, until `data` serializes within budget."""
+    if not isinstance(data, dict):
+        return None
+    budget = MAX_RESPONSE_CHARS - _TRIM_NOTE_CHARS
+    cut: Dict[str, str] = {}
+
+    while size > budget:
+        lists = [
+            (len(_compact(child)), path, child)
+            for path, _, _, child in _walk(data)
+            if isinstance(child, list) and len(child) > _MIN_LIST_ITEMS
+        ]
+        if not lists:
+            break
+        _, path, items = max(lists, key=lambda entry: entry[0])
+        total, over = len(items), size - budget
+        # Drop from the tail only as many entries as the overflow needs.
+        while len(items) > _MIN_LIST_ITEMS and over > 0:
+            over -= len(_compact(items.pop())) + 1
+        shown = cut.get(path, f"x of {total}").split(" of ")[1]
+        cut[path] = f"{len(items)} of {shown}"
+        size = len(_compact(data))
+
+    while size > budget:
+        strings = [
+            (len(child), path, parent, key)
+            for path, parent, key, child in _walk(data)
+            if isinstance(child, str) and len(child) > _MIN_STRING_CHARS + 100
+        ]
+        if not strings:
+            return None
+        length, path, parent, key = max(strings, key=lambda entry: entry[0])
+        keep = max(_MIN_STRING_CHARS, length - (size - budget) - 60)
+        parent[key] = parent[key][:keep] + f"... [cut, {length} chars total]"
+        cut[path] = f"{keep} of {length} chars"
+        size = len(_compact(data))
+
+    note = {"reason": f"response exceeded {MAX_RESPONSE_CHARS} chars", "shortened": cut}
+    note["hint"] = _NARROW_HINT
+    data["_trimmed"] = note
+    text = _compact(data)
+    return text if len(text) <= MAX_RESPONSE_CHARS else None
 
 
 def truncate(text: str, limit: int) -> str:
@@ -72,6 +147,51 @@ def truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + f"... [truncated, {len(text)} chars total]"
+
+
+def read_source_lines(project_path, file_path: str, start_line, end_line) -> "str | None":
+    """Lines start_line..end_line of a repo file, or None when unavailable.
+
+    The engine keeps only the first ~4 KB of a definition in the index, so
+    the file is the complete source. Paths that leave the repo are refused.
+    """
+    if not (file_path and start_line and end_line):
+        return None
+    root = Path(project_path).resolve()
+    try:
+        target = (root / file_path).resolve()
+        target.relative_to(root)
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (OSError, ValueError):
+        return None
+    if end_line > len(lines):
+        return None  # file changed since it was indexed
+    return "\n".join(lines[start_line - 1 : end_line])
+
+
+def clip_source(code: str, limit: int, first_line: int, from_line: int = 0) -> Dict[str, Any]:
+    """Source text cut on a line boundary, with the lines shown and left over.
+
+    `first_line` is the file line of the code's first line; `from_line`
+    (a file line, 0 = start) pages into a long definition. When lines are
+    left over, "more" names the next from_line, so no part is unreachable.
+    """
+    lines = code.splitlines()
+    last_line = first_line + max(len(lines) - 1, 0)
+    start = min(max(from_line or first_line, first_line), last_line)
+    shown, used = [], 0
+    for line in lines[start - first_line :]:
+        if shown and used + len(line) + 1 > limit:
+            break
+        shown.append(line[:limit])
+        used += len(line) + 1
+    end = start + len(shown) - 1
+    result: Dict[str, Any] = {"code_content": "\n".join(shown)}
+    if start > first_line or end < last_line:
+        result["code_lines"] = f"{start}-{end} of {first_line}-{last_line}"
+    if end < last_line:
+        result["more"] = f"call again with from_line={end + 1} for the rest"
+    return result
 
 
 def symbol_line(entry: Dict[str, Any]) -> str:
@@ -109,10 +229,14 @@ def project_md_status(project_path) -> Dict[str, str]:
         "status": "missing",
         "path": str(path),
         "required_action": (
-            "project.md is missing. You MUST create it before relying on "
-            "feature-level analysis: add a '## Feature: <Name>' section per "
-            "feature with Description, Decisions, Files (glob patterns), and "
-            "Dependencies. See the trellis-mcp skill project.md template."
+            "project.md is missing. Create it at the repo root before relying on "
+            "feature-level analysis. Format (parsed strictly): one "
+            "'## Feature: <Name>' section per feature holding a plain-text "
+            "description, then '### Decisions' ('- DEC-001: decision (because: "
+            "rationale)' with nested '- Constraint: ...'), '### Files' (one glob "
+            "per line, e.g. '- src/auth/**') and '### Dependencies' ('- Feature: "
+            "<Other>'). Tables and '- **Description**:' layouts are ignored. "
+            "Full template: MCP resource trellis://skill."
         ),
     }
 
@@ -187,6 +311,16 @@ http_token = os.environ.get("TRELLIS_API_KEY", "").strip() or secrets.token_hex(
 def _http_token() -> str:
     """Token enforced by the guard: TRELLIS_API_KEY if set, else launch token."""
     return os.environ.get("TRELLIS_API_KEY", "").strip() or http_token
+
+
+def page_token() -> str:
+    """Token embedded in the served UI page.
+
+    With TRELLIS_UI_TICKETS a short-lived session token stands in for the
+    key, so the key itself never reaches a browser.
+    """
+    token = _http_token()
+    return ui_ticket.issue_session(token) if ui_ticket.enabled() else token
 
 
 def current_token() -> str:
@@ -299,10 +433,17 @@ class LocalHttpGuard:
                 bool(headers.get("x-trellis-token"))
                 and hmac.compare_digest(headers["x-trellis-token"], token)
             )
+            tickets = ui_ticket.enabled()
+            # The page's session token: good everywhere but the agent tool endpoint.
+            if not token_ok and tickets and not path.startswith("/mcp"):
+                token_ok = ui_ticket.session_valid(headers.get("x-trellis-token"), token)
             if not token_ok and trusted and path == "/":
                 query = parse_qs(scope.get("query_string", b"").decode("latin-1"))
-                presented = query.get("token", [""])[0]
-                token_ok = bool(presented) and hmac.compare_digest(presented, token)
+                if tickets:  # a single-use link; the key itself is not accepted in the address
+                    token_ok = ui_ticket.redeem_link(query.get("ticket", [""])[0], token)
+                else:
+                    presented = query.get("token", [""])[0]
+                    token_ok = bool(presented) and hmac.compare_digest(presented, token)
             if not token_ok:
                 await self._reject(
                     send,
@@ -379,6 +520,37 @@ def set_sync_job(job_key: str, job: dict) -> None:
     write_sync_status(job_key, job)
 
 
+def sync_failure_detail(result: Dict[str, Any], limit: int = 2000) -> str:
+    """Why a bridge sync failed: the tail of the engine's stderr (or stdout)."""
+    from src.trellis.utils import strip_ansi
+
+    text = strip_ansi(result.get("stderr") or result.get("stdout") or "").strip()
+    return text[-limit:] or "sync exited without success"
+
+
+class UnknownProjectError(ValueError):
+    """The id names no indexed project (REST: 404, code "unknown_project")."""
+
+
+def check_project_id(project_id: str) -> None:
+    """Reject ids that are empty, only dots, or a relative path (ValueError).
+
+    Joined onto the cwd or the Trellis root's parent they would name that
+    directory itself or climb out of it ('' -> the whole repos folder).
+    """
+    path = Path(project_id)
+    if project_id.replace(".", "").strip() and (
+        path.is_absolute()
+        or not (path.drive or "/" in project_id or "\\" in project_id)
+    ):
+        return
+    raise UnknownProjectError(
+        f"Unknown project '{project_id}'. Pass the id of an indexed project "
+        "(a plain name, not a relative path). To index one: "
+        "trellis sync <repo root> --project-id <id> (headless CLI, run by the operator)"
+    )
+
+
 def _require_registered(resolved: Path) -> None:
     """Reject absolute paths that are not registered projects.
 
@@ -390,7 +562,7 @@ def _require_registered(resolved: Path) -> None:
 
     registered = {Path(p).resolve() for p in list_registered_projects().values()}
     if resolved not in registered:
-        raise ValueError(
+        raise UnknownProjectError(
             f"'{resolved}' is not a registered project. Ask the operator to index it first: `trellis sync <repo_path> --project-id <id>`."
         )
 
@@ -402,10 +574,13 @@ def resolve_project_path(project_id: str, allow_unregistered: bool = False) -> s
     Never resolves to a directory inside the trellis repo to avoid polluting it.
     Absolute paths are honored only for registered projects unless
     allow_unregistered=True (the trellis_sync path, which registers them).
+    Empty and relative-path ids are rejected (see check_project_id).
     """
-    if project_id == "trellis":
+    # In a bundled build TRELLIS_ROOT is the unpack dir, never the Trellis repo.
+    if project_id == "trellis" and not getattr(sys, "frozen", False):
         return str(TRELLIS_ROOT)
 
+    check_project_id(project_id)
     path = Path(project_id)
     trellis_root = TRELLIS_ROOT
 
@@ -471,11 +646,11 @@ def resolve_project_path(project_id: str, allow_unregistered: bool = False) -> s
             project_id, list_registered_projects().keys(), n=3, cutoff=0.5
         )
         if close:
-            raise ValueError(
+            raise UnknownProjectError(
                 f"Unknown project '{project_id}'. Did you mean: "
                 f"{', '.join(close)}? {hint}"
             )
-        raise ValueError(f"Unknown project '{project_id}'. {hint}")
+        raise UnknownProjectError(f"Unknown project '{project_id}'. {hint}")
 
     # Prefer the candidate with a .git directory
     for candidate in candidates:
@@ -588,6 +763,205 @@ def sync_guidance(job: dict, index_exists: bool) -> str:
     return "Index exists and no sync is running."
 
 
+# ------------------------------------------------------------------
+# Registration and index builds over REST (for integrating backends)
+# ------------------------------------------------------------------
+
+_PROJECT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SERVER_BUILD_SOURCES = {"api", "flowstate"}  # builds this server process runs itself
+
+
+def project_roots() -> list:
+    """Folders POST /projects may register repos from.
+
+    TRELLIS_PROJECT_ROOTS, separated by os.pathsep. Empty (the default)
+    keeps REST registration off: projects are then indexed by the operator
+    with `trellis sync`.
+    """
+    raw = os.environ.get("TRELLIS_PROJECT_ROOTS", "")
+    return [Path(part.strip()).expanduser().resolve() for part in raw.split(os.pathsep) if part.strip()]
+
+
+def checked_registration(payload: Any) -> tuple:
+    """(project id, resolved repo path) from a POST /projects body, or ValueError.
+
+    The path must be an existing directory strictly inside one of
+    project_roots(), so the route cannot point the indexer anywhere else.
+    """
+    if not isinstance(payload, dict) or set(payload) != {"id", "path"}:
+        raise ValueError('Send exactly {"id", "path"}.')
+    project_id, raw = payload["id"], payload["path"]
+    if (
+        not isinstance(project_id, str)
+        or not _PROJECT_ID_RE.fullmatch(project_id)
+        or not project_id.strip(".")
+    ):
+        raise ValueError("A project id is 1-128 letters, digits, dots, dashes and underscores.")
+    if not isinstance(raw, str) or "\0" in raw or len(raw) > 4096 or not Path(raw).is_absolute():
+        raise ValueError("The repository path must be absolute.")
+    try:
+        repo = Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError("The repository folder does not exist.") from None
+    if not repo.is_dir() or not any(root in repo.parents for root in project_roots()):
+        raise ValueError("Only a folder inside TRELLIS_PROJECT_ROOTS can be registered.")
+    return project_id, repo
+
+
+def run_index_build(project_id: str, job: dict) -> dict:
+    """Full index of a registered project; records the outcome in its sync job.
+
+    Blocking: run it in a worker thread, and only when the project has no
+    build running, so one project never has two builds at once.
+    """
+    bridge = None
+    try:
+        bridge = get_bridge(project_id)
+        result = bridge.sync_project()
+        if not result.get("success"):
+            detail = (result.get("stderr") or result.get("stdout") or "").strip()
+            raise RuntimeError(detail[-300:] or "the index build failed")
+        nodes, files = _index_counts(bridge.code_graph_path / "index.db")
+        job.update(state="completed", detail="", nodes=nodes or 0, files=files or 0)
+    except Exception as error:
+        job.update(state="failed", detail=f"{type(error).__name__}: {error}"[:300])
+    job["finished_at"] = now_iso()
+    set_sync_job(project_id, job)
+    if job["state"] == "completed":
+        try:  # feature notes from project.md, as the operator's sync does
+            from src.trellis.spec_note_sync import sync_feature_notes
+
+            sync_feature_notes(str(bridge.project_path))
+        except Exception:
+            pass
+    return job
+
+
+def fail_interrupted_builds() -> None:
+    """Mark builds a stopped server left "running" on disk as failed.
+
+    Called once at server start, before any build of its own can run, so
+    nobody waits forever for a build that died with the previous process.
+    Operator CLI syncs run in their own process and are left alone.
+    """
+    from src.trellis.utils import list_registered_projects, read_sync_status
+
+    for project_id in list_registered_projects():
+        job = read_sync_status(project_id)
+        if (
+            isinstance(job, dict)
+            and job.get("state") == "running"
+            and job.get("source") in _SERVER_BUILD_SOURCES
+        ):
+            job.update(
+                state="failed",
+                detail="the Trellis service stopped during the build",
+                finished_at=now_iso(),
+            )
+            set_sync_job(project_id, job)
+
+
+def load_plugins(app) -> list:
+    """Import each module named in TRELLIS_PLUGINS and call its register(app, core).
+
+    A plugin adds its own routes to the API app and may wrap Trellis
+    internals; that is how an integrating product extends the server without
+    editing its source. A plugin that fails to load stops the server: a
+    half-extended server would quietly lack routes its caller relies on.
+    """
+    names = [n.strip() for n in os.environ.get("TRELLIS_PLUGINS", "").split(",") if n.strip()]
+    for name in names:
+        importlib.import_module(name).register(app, sys.modules[__name__])
+    return names
+
+
+def symbol_details(bridge, symbol: str, include_source: bool = True, from_line: int = 0) -> Dict[str, Any]:
+    """Location, signature, callers, callees and (paged) source of one symbol.
+
+    Blocking. Source comes from the file, since the index keeps only the
+    start of a long definition; see clip_source for paging.
+    """
+    from src.trellis import graph_queries as gq
+
+    def lines(entries, cap):
+        return [f"{c['file_path']}:{c['line']} {c['qualified_name']}" for c in entries[:cap]]
+
+    bridge.ensure_fresh()
+    node = bridge.lookup_symbol(symbol)
+    file_part, name = gq.split_symbol(symbol)
+    if node is None:
+        # Not a function/class in the index (a constant, interface, type...):
+        # ask upstream, and keep only a hit in the named file.
+        node = bridge.upstream_ast_node(name, file_path=file_part or None)
+        found_in = (node or {}).get("file_path", "") if isinstance(node, dict) else ""
+        if file_part and not (found_in and gq.path_matches(found_in, file_part)):
+            node = None
+    if not isinstance(node, dict) or not node.get("name"):
+        return {"error": f"Function '{symbol}' not found in index"}
+
+    code = node.pop("code_content", None)
+    node.pop("source", None)
+    if include_source:
+        full = read_source_lines(
+            bridge.project_path, node.get("file_path"), node.get("start_line"), node.get("end_line")
+        )
+        code = full if full is not None else code
+        if isinstance(code, str):
+            node.update(clip_source(code, MAX_CODE_CONTENT_CHARS, node.get("start_line") or 1, from_line))
+    if isinstance(node.get("callers"), list):
+        callers, callees = node.pop("callers"), node.pop("callees", [])
+        node["caller_count"] = len(callers)
+        node["callers"] = lines(callers, 15)
+        node["callees"] = lines(callees, 30)
+        if len(callees) > 30:
+            node["callees_truncated"] = True
+    return node
+
+
+def with_source(bridge, rows: Any, include_source: bool = True) -> Any:
+    """Search hits with whole-line source read from the file, or without source.
+
+    The engine's own code_content stops mid-line after ~4 KB; here it is cut
+    on a line boundary and code_lines says which lines are shown.
+    """
+    if not isinstance(rows, list):
+        return rows
+    for row in rows:
+        if not isinstance(row, dict) or "code_content" not in row:
+            continue
+        code = row.pop("code_content")
+        if not include_source:
+            continue
+        full = read_source_lines(
+            bridge.project_path, row.get("file_path"), row.get("start_line"), row.get("end_line")
+        )
+        code = full if full is not None else code
+        if isinstance(code, str):
+            row.update(clip_source(code, MAX_CODE_CONTENT_CHARS, row.get("start_line") or 1))
+    return rows
+
+
+def _index_counts(db_path: Path) -> tuple:
+    """(nodes, files) as the engine's index status reports them, read from the DB.
+
+    Reading the file keeps a status listing from starting an engine process
+    and file watcher per project. (None, None) when the index is unreadable
+    right now, e.g. mid-write.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    try:
+        with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5)) as conn:
+            nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+            files = conn.execute(
+                "SELECT COUNT(*) FROM files WHERE path NOT LIKE '<%>'"
+            ).fetchone()[0]
+        return nodes, files
+    except sqlite3.Error:
+        return None, None
+
+
 def project_sync_summary(project_id: str) -> dict:
     """Per-project sync status summary. Blocking — call via asyncio.to_thread."""
     from src.trellis.utils import list_registered_projects, read_sync_status
@@ -598,21 +972,9 @@ def project_sync_summary(project_id: str) -> dict:
         return {"error": str(e)}
 
     registered = list_registered_projects().get(project_id)
-    index_exists = (Path(repo) / ".code-graph" / "index.db").exists()
-
-    nodes = None
-    files = None
-    if index_exists:
-        try:
-            bridge = get_bridge(project_id)
-            health = bridge.health_check()
-            nodes = health.get("nodes_count")
-            files = health.get("files_count")
-        except Exception:
-            # Index present but unreadable right now (e.g. mid-write) — report
-            # counts as null rather than failing the whole status call.
-            nodes = None
-            files = None
+    db_path = Path(repo) / ".code-graph" / "index.db"
+    index_exists = db_path.exists()
+    nodes, files = _index_counts(db_path) if index_exists else (None, None)
 
     job = sync_jobs.get(project_id) or read_sync_status(project_id)
 

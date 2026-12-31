@@ -17,12 +17,15 @@ Patterns detected:
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 from tree_sitter import Language, Node, Parser
+
+logger = logging.getLogger(__name__)
 
 
 def _load_js_language() -> Language:
@@ -30,6 +33,18 @@ def _load_js_language() -> Language:
     import tree_sitter_javascript
 
     return Language(tree_sitter_javascript.language())
+
+
+def _iter_nodes(root: Node) -> Iterator[Node]:
+    """Yield root and its descendants in source order.
+
+    Uses an explicit stack: minified code nests deeper than Python can recurse.
+    """
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
 
 
 @dataclass
@@ -54,6 +69,8 @@ class CommandRegistration:
     file_path: str
     execute_symbol: str = ""
     undo_symbol: str = ""
+    start_line: int = 0  # extent of the command object literal
+    end_line: int = 0
 
 
 @dataclass
@@ -88,8 +105,10 @@ class JsPatternIndexer:
         self.commands: Dict[str, CommandRegistration] = {}
         self.components: Dict[str, ComponentMapping] = {}  # key -> last call site
         self.component_calls: List[ComponentMapping] = []  # every call site
-        # file -> local name -> module specifier, from `import X from '...'`
-        self.imports: Dict[str, Dict[str, str]] = {}
+        # file -> local name -> (module specifier, exported name), from top-level
+        # `import X from '...'` and `const X = require('...')`; the exported
+        # name of a default import or whole-module require is "default".
+        self.imports: Dict[str, Dict[str, Tuple[str, str]]] = {}
         self.properties: Dict[str, List[PropertyMapping]] = {}
         self.instantiations: Dict[str, List[Tuple[str, int]]] = {}
         self.command_name_map: Dict[str, str] = {}
@@ -104,34 +123,40 @@ class JsPatternIndexer:
 
         Pass the files code-graph indexed when known; otherwise the tree is
         walked, skipping hidden, dependency and build directories. Each file
-        is parsed once per run.
+        is parsed once per run; one that fails to analyze is skipped.
         """
         if paths is None:
             paths = self._discover()
         paths = [p for p in paths if "node_modules" not in p.parts]
-        self._trees: Dict[Path, Optional[Tuple[str, object]]] = {}
+        self._trees: Dict[Path, Optional[Tuple[bytes, object]]] = {}
         try:
             # First resolve commandNames/componentNames constants and class maps
             # so later patterns can map `commandNames.APPLY_FILTER` -> `applyFilter`
             # and `new SUB_UI_COMPONENT[name]()` -> all mapped class names.
-            self._resolve_constants(paths)
+            self._each_file(paths, self._extract_constant_maps)
 
             # Pre-pass: collect class/object maps (e.g. SUB_UI_COMPONENT = { Shape, ... })
-            for path in paths:
-                self._index_object_maps(path)
+            self._each_file(paths, self._index_object_maps)
 
             # First pass: collect command registrations so second pass can resolve
             # dynamic invocations like `this.execute(commands.CLEAR_OBJECTS)`.
-            for path in paths:
-                self._index_file(path, registrations_only=True)
+            self._each_file(paths, lambda p: self._index_file(p, registrations_only=True))
 
             # Second pass: detect executions, instantiations, components, properties.
-            for path in paths:
-                self._index_file(path, registrations_only=False)
+            self._each_file(paths, self._index_file)
         finally:
             self._trees = {}  # parse trees are large; drop them after the run
 
         return self
+
+    def _each_file(self, paths: List[Path], visit: Callable[[Path], None]) -> None:
+        """Run one pass over every file, dropping any file that raises."""
+        for path in paths:
+            try:
+                visit(path)
+            except Exception as exc:
+                logger.warning("Skipping JS patterns in %s: %r", path, exc)
+                self._trees[path] = None
 
     def _discover(self) -> List[Path]:
         found: List[Path] = []
@@ -140,14 +165,14 @@ class JsPatternIndexer:
             found += [Path(root) / f for f in files if f.endswith(".js")]
         return found
 
-    def _parsed(self, path: Path) -> Optional[Tuple[str, object]]:
+    def _parsed(self, path: Path) -> Optional[Tuple[bytes, object]]:
         """(source, tree) for a file, parsed once per index() run."""
         cache = getattr(self, "_trees", None)
         if cache is not None and path in cache:
             return cache[path]
         try:
-            source = path.read_text(encoding="utf-8")
-            result = (source, self._parser.parse(source.encode("utf-8")))
+            source = path.read_text(encoding="utf-8").encode("utf-8")
+            result = (source, self._parser.parse(source))
         except Exception:
             result = None
         if cache is not None:
@@ -164,7 +189,7 @@ class JsPatternIndexer:
             return
         source, tree = parsed
 
-        def _walk_maps(node: Node) -> None:
+        for node in _iter_nodes(tree.root_node):
             if node.type in (
                 "export_statement",
                 "variable_declaration",
@@ -220,16 +245,15 @@ class JsPatternIndexer:
                                         entries[key] = key
                             if entries:
                                 self.object_maps[map_name] = entries
-            for child in node.children:
-                _walk_maps(child)
-
-        _walk_maps(tree.root_node)
         self._index_imports(path, source, tree.root_node)
 
-    def _index_imports(self, path: Path, source: str, root: Node) -> None:
-        """Record `import X from 'm'` / `import { X as Y } from 'm'` bindings."""
-        bindings: Dict[str, str] = {}
+    def _index_imports(self, path: Path, source: bytes, root: Node) -> None:
+        """Record top-level import and `const X = require('m')` bindings."""
+        bindings: Dict[str, Tuple[str, str]] = {}
         for stmt in root.children:
+            if stmt.type in ("variable_declaration", "lexical_declaration"):
+                bindings.update(self._require_bindings(stmt, source))
+                continue
             if stmt.type != "import_statement":
                 continue
             spec_node = stmt.child_by_field_name("source")
@@ -241,69 +265,75 @@ class JsPatternIndexer:
                     continue
                 for part in clause.children:
                     if part.type == "identifier":  # default import
-                        bindings[self._node_text(part, source)] = spec
+                        bindings[self._node_text(part, source)] = (spec, "default")
                     elif part.type == "named_imports":
                         for item in part.children:
                             if item.type == "import_specifier":
-                                local = item.child_by_field_name("alias") or item.child_by_field_name("name")
+                                name = item.child_by_field_name("name")
+                                local = item.child_by_field_name("alias") or name
                                 if local is not None:
-                                    bindings[self._node_text(local, source)] = spec
+                                    bindings[self._node_text(local, source)] = (
+                                        spec, self._node_text(name, source)
+                                    )
         if bindings:
             rel = path.relative_to(self.project_path).as_posix()
             self.imports[rel] = bindings
 
-    def _resolve_constants(self, paths: List[Path]) -> None:
-        """Find commandNames / componentMaps declarations and build maps."""
-        for path in paths:
-            parsed = self._parsed(path)
-            if parsed is not None:
-                self._extract_constant_maps(parsed[1].root_node, parsed[0])
+    def _require_bindings(self, stmt: Node, source: bytes) -> Dict[str, Tuple[str, str]]:
+        """Bindings of `X = require('m')` / `{ X, Y: Z } = require('m')`."""
+        bindings: Dict[str, Tuple[str, str]] = {}
+        for declarator in stmt.children:
+            name_node = declarator.child_by_field_name("name")
+            call = declarator.child_by_field_name("value")
+            if name_node is None or call is None or call.type != "call_expression":
+                continue
+            fn = call.child_by_field_name("function")
+            args = call.child_by_field_name("arguments")
+            if fn is None or args is None or self._node_text(fn, source) != "require":
+                continue
+            arg = next((c for c in args.children if c.type == "string"), None)
+            if arg is None:
+                continue
+            spec = self._node_text(arg, source).strip("\"'")
+            if name_node.type == "identifier":
+                bindings[self._node_text(name_node, source)] = (spec, "default")
+            elif name_node.type == "object_pattern":
+                for item in name_node.children:
+                    name = local = item
+                    if item.type == "pair_pattern":
+                        name = item.child_by_field_name("key")
+                        local = item.child_by_field_name("value")
+                    if local.type in ("identifier", "shorthand_property_identifier_pattern"):
+                        bindings[self._node_text(local, source)] = (
+                            spec, self._node_text(name, source)
+                        )
+        return bindings
 
-    def _extract_constant_maps(self, node: Node, source: str) -> None:
-        """Extract export const commandNames = {...} and keyMirror(...) maps."""
-        if node.type in (
-            "export_statement",
-            "variable_declaration",
-            "lexical_declaration",
-        ):
-            decl = None
-            if node.type == "export_statement":
-                decl = next(
-                    (
-                        c
-                        for c in node.children
-                        if c.type in ("variable_declaration", "lexical_declaration")
-                    ),
-                    None,
+    def _extract_constant_maps(self, path: Path) -> None:
+        """Extract commandNames = {...} and componentNames = keyMirror(...) maps."""
+        parsed = self._parsed(path)
+        if parsed is None:
+            return
+        source, tree = parsed
+        for node in _iter_nodes(tree.root_node):
+            if node.type != "variable_declarator":
+                continue
+            name_node = node.child_by_field_name("name")
+            value_node = node.child_by_field_name("value")
+            if name_node is None or value_node is None:
+                continue
+
+            name = self._node_text(name_node, source)
+            if name == "commandNames" and value_node.type == "object":
+                self.command_name_map.update(
+                    self._parse_string_object(value_node, source)
                 )
-            else:
-                decl = node
+            elif name == "componentNames":
+                self.component_name_map.update(
+                    self._parse_key_mirror(value_node, source)
+                )
 
-            if decl is None:
-                return
-
-            for declarator in decl.children:
-                if declarator.type != "variable_declarator":
-                    continue
-                name_node = declarator.child_by_field_name("name")
-                value_node = declarator.child_by_field_name("value")
-                if name_node is None or value_node is None:
-                    continue
-
-                name = self._node_text(name_node, source)
-                if name == "commandNames" and value_node.type == "object":
-                    self.command_name_map.update(
-                        self._parse_string_object(value_node, source)
-                    )
-                elif name == "componentNames":
-                    self.component_name_map.update(
-                        self._parse_key_mirror(value_node, source)
-                    )
-
-        for child in node.children:
-            self._extract_constant_maps(child, source)
-
-    def _parse_string_object(self, node: Node, source: str) -> Dict[str, str]:
+    def _parse_string_object(self, node: Node, source: bytes) -> Dict[str, str]:
         """Parse { KEY: 'value', ... } into a dict."""
         result: Dict[str, str] = {}
         for pair in node.children:
@@ -319,7 +349,7 @@ class JsPatternIndexer:
                 result[key] = value
         return result
 
-    def _parse_key_mirror(self, node: Node, source: str) -> Dict[str, str]:
+    def _parse_key_mirror(self, node: Node, source: bytes) -> Dict[str, str]:
         """Parse keyMirror('A', 'B') or { A: 'A', B: 'B' } into a dict."""
         result: Dict[str, str] = {}
         if node.type == "call_expression":
@@ -362,111 +392,59 @@ class JsPatternIndexer:
             registrations_only=registrations_only,
         )
 
-    def _build_local_object_map(self, node: Node, source: str) -> Dict[str, Node]:
-        """Map variable names to object/subscript literal values in scope."""
+    def _build_local_object_map(self, root: Node, source: bytes) -> Dict[str, Node]:
+        """Map variable names to object/subscript literal values in the file."""
         result: Dict[str, Node] = {}
-        if node.type in (
-            "export_statement",
-            "variable_declaration",
-            "lexical_declaration",
-        ):
-            decl = node
-            if node.type == "export_statement":
-                decl = next(
-                    (
-                        c
-                        for c in node.children
-                        if c.type in ("variable_declaration", "lexical_declaration")
-                    ),
-                    None,
-                )
-            if decl:
-                for declarator in decl.children:
-                    if declarator.type != "variable_declarator":
-                        continue
-                    name_node = declarator.child_by_field_name("name")
-                    value_node = declarator.child_by_field_name("value")
-                    if name_node and value_node:
-                        if value_node.type in ("object", "subscript_expression"):
-                            result[self._node_text(name_node, source)] = value_node
-
-        for child in node.children:
-            result.update(self._build_local_object_map(child, source))
+        for node in _iter_nodes(root):
+            if node.type != "variable_declarator":
+                continue
+            name_node = node.child_by_field_name("name")
+            value_node = node.child_by_field_name("value")
+            if name_node and value_node:
+                if value_node.type in ("object", "subscript_expression"):
+                    result[self._node_text(name_node, source)] = value_node
         return result
 
     def _walk(
         self,
-        node: Node,
+        root: Node,
         path: Path,
-        source: str,
+        source: bytes,
         local_objects: Dict[str, Node],
         registrations_only: bool = False,
     ) -> None:
-        """Recursively walk AST and dispatch to pattern detectors."""
-        self._detect_command_registration(node, path, source, local_objects)
+        """Walk the AST and dispatch each node to the pattern detectors."""
+        # Carry the class name down: Node.parent re-walks from the root each time.
+        stack: List[Tuple[Node, Optional[str]]] = [(root, None)]
+        while stack:
+            node, class_name = stack.pop()
+            self._detect_command_registration(node, path, source, local_objects)
 
-        if not registrations_only:
-            self._detect_command_execution(node, path, source)
-            self._detect_component_access(node, path, source)
-            self._detect_instantiation(node, path, source, local_objects)
-            self._detect_property_assignment(node, path, source)
-            self._detect_typed_property_call(node, path, source)
-            self._detect_this_method_call(node, path, source)
-            self._detect_property_assignment_map(node, path, source)
+            if not registrations_only:
+                self._detect_command_execution(node, path, source)
+                self._detect_component_access(node, path, source)
+                self._detect_instantiation(node, path, source, local_objects)
+                self._detect_property_assignment(node, path, source, class_name)
+                self._detect_typed_property_call(node, path, source, class_name)
+                self._detect_this_method_call(node, path, source, class_name)
+                self._detect_property_assignment_map(node, path, source)
 
-        for child in node.children:
-            self._walk(
-                child,
-                path,
-                source,
-                local_objects,
-                registrations_only=registrations_only,
-            )
+            if node.type == "class_declaration":
+                name_node = node.child_by_field_name("name")
+                if name_node:
+                    class_name = self._node_text(name_node, source)
+            stack.extend((child, class_name) for child in reversed(node.children))
 
-    def _node_text(self, node: Node, source: str) -> str:
-        """Extract source text for a node."""
-        return source[node.start_byte : node.end_byte]
+    def _node_text(self, node: Node, source: bytes) -> str:
+        """Extract source text for a node (tree-sitter offsets count bytes)."""
+        return source[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
     def _node_location(self, node: Node, path: Path) -> Tuple[int, int]:
         """Return (line, column) for a node."""
         return (node.start_point[0] + 1, node.start_point[1])
 
-    def _is_call(
-        self, node: Node, object_name: str, method_name: str
-    ) -> Optional[Node]:
-        """Check if node is object_name.method_name(args) and return args node."""
-        if node.type != "call_expression":
-            return None
-
-        fn = node.child_by_field_name("function")
-        args = node.child_by_field_name("arguments")
-        if fn is None or args is None:
-            return None
-
-        if fn.type != "member_expression":
-            return None
-
-        obj = fn.child_by_field_name("object")
-        prop = fn.child_by_field_name("property")
-        if obj is None or prop is None:
-            return None
-
-        if (
-            self._node_text(obj, source="") == object_name
-            and self._node_text(prop, source="") == method_name
-        ):
-            return args
-
-        # For cases where we don't have source cached, compare against raw bytes
-        obj_text = fn.child_by_field_name("object").text.decode("utf-8")
-        prop_text = fn.child_by_field_name("property").text.decode("utf-8")
-        if obj_text == object_name and prop_text == method_name:
-            return args
-
-        return None
-
     def _detect_command_registration(
-        self, node: Node, path: Path, source: str, local_objects: Dict[str, Node]
+        self, node: Node, path: Path, source: bytes, local_objects: Dict[str, Node]
     ) -> None:
         """Detect commandFactory.register({ name: '...', execute: fn })."""
         if node.type != "call_expression":
@@ -529,6 +507,8 @@ class JsPatternIndexer:
             file_path=rel_path,
             execute_symbol=execute or "",
             undo_symbol=undo or "",
+            start_line=command_obj.start_point[0] + 1,
+            end_line=command_obj.end_point[0] + 1,
         )
         self.edges.append(
             SyntheticEdge(
@@ -543,7 +523,7 @@ class JsPatternIndexer:
             )
         )
 
-    def _extract_method_name(self, node: Node, source: str) -> str:
+    def _extract_method_name(self, node: Node, source: bytes) -> str:
         """Return declared name for method/function/arrow expressions."""
         if node.type == "method_definition":
             name_node = node.child_by_field_name("name")
@@ -555,7 +535,7 @@ class JsPatternIndexer:
                 return self._node_text(name_node, source)
         return ""
 
-    def _detect_command_execution(self, node: Node, path: Path, source: str) -> None:
+    def _detect_command_execution(self, node: Node, path: Path, source: bytes) -> None:
         """Detect execute('commandName' | commandNames.X) calls."""
         if node.type != "call_expression":
             return
@@ -594,7 +574,7 @@ class JsPatternIndexer:
             )
         )
 
-    def _detect_component_access(self, node: Node, path: Path, source: str) -> None:
+    def _detect_component_access(self, node: Node, path: Path, source: bytes) -> None:
         """Detect getComponent(componentNames.X | 'X') calls."""
         if node.type != "call_expression":
             return
@@ -632,7 +612,7 @@ class JsPatternIndexer:
         self.component_calls.append(mapping)
 
     def _detect_instantiation(
-        self, node: Node, path: Path, source: str, local_objects: Dict[str, Node]
+        self, node: Node, path: Path, source: bytes, local_objects: Dict[str, Node]
     ) -> None:
         """Detect new ClassName(...) expressions and dynamic lookups like new SUB_UI_COMPONENT[X]()."""
         if node.type != "new_expression":
@@ -662,7 +642,7 @@ class JsPatternIndexer:
             if obj:
                 obj_text = self._node_text(obj, source)
                 if obj_text in self.object_maps:
-                    class_names.extend(self.object_maps[obj_text].keys())
+                    class_names.extend(self.object_maps[obj_text].values())
         elif ctor.type == "member_expression":
             obj = ctor.child_by_field_name("object")
             prop = ctor.child_by_field_name("property")
@@ -698,7 +678,9 @@ class JsPatternIndexer:
                 )
             )
 
-    def _detect_property_assignment(self, node: Node, path: Path, source: str) -> None:
+    def _detect_property_assignment(
+        self, node: Node, path: Path, source: bytes, class_name: Optional[str]
+    ) -> None:
         """Detect this._prop = new ClassName(...) in constructors/methods."""
         if node.type != "assignment_expression":
             return
@@ -730,8 +712,6 @@ class JsPatternIndexer:
 
         instance_class = self._node_text(ctor, source)
 
-        # Determine enclosing class name by looking up the syntax tree
-        class_name = self._find_enclosing_class(node, source)
         if not class_name:
             return
 
@@ -758,7 +738,9 @@ class JsPatternIndexer:
             )
         )
 
-    def _detect_typed_property_call(self, node: Node, path: Path, source: str) -> None:
+    def _detect_typed_property_call(
+        self, node: Node, path: Path, source: bytes, class_name: Optional[str]
+    ) -> None:
         """Detect this._prop.method() where _prop was typed via assignment."""
         if node.type != "call_expression":
             return
@@ -784,7 +766,6 @@ class JsPatternIndexer:
         if self._node_text(this_node, source) != "this":
             return
 
-        class_name = self._find_enclosing_class(node, source)
         if not class_name:
             return
 
@@ -814,7 +795,9 @@ class JsPatternIndexer:
             )
         )
 
-    def _detect_this_method_call(self, node: Node, path: Path, source: str) -> None:
+    def _detect_this_method_call(
+        self, node: Node, path: Path, source: bytes, class_name: Optional[str]
+    ) -> None:
         """Detect this._methodName() calls within the same class."""
         if node.type != "call_expression":
             return
@@ -831,7 +814,6 @@ class JsPatternIndexer:
         if self._node_text(obj_node, source) != "this":
             return
 
-        class_name = self._find_enclosing_class(node, source)
         if not class_name:
             return
 
@@ -852,7 +834,7 @@ class JsPatternIndexer:
         )
 
     def _detect_property_assignment_map(
-        self, node: Node, path: Path, source: str
+        self, node: Node, path: Path, source: bytes
     ) -> None:
         """Detect this._map = { Key, ... } assignments to resolve dynamic instantiations."""
         if node.type != "assignment_expression":
@@ -894,18 +876,7 @@ class JsPatternIndexer:
         if entries:
             self.object_maps[map_name] = entries
 
-    def _find_enclosing_class(self, node: Node, source: str) -> Optional[str]:
-        """Walk up AST to find enclosing class declaration name."""
-        current = node.parent
-        while current:
-            if current.type in ("class_declaration", "export_statement"):
-                name_node = current.child_by_field_name("name")
-                if name_node:
-                    return self._node_text(name_node, source)
-            current = current.parent
-        return None
-
-    def _resolve_string_or_constant(self, node: Node, source: str) -> str:
+    def _resolve_string_or_constant(self, node: Node, source: bytes) -> str:
         """Resolve a node to a string value if possible."""
         if node.type == "string":
             return self._node_text(node, source).strip("\"'")
@@ -928,13 +899,16 @@ class JsPatternIndexer:
             return text
         return ""
 
-    def _resolve_component_key(self, node: Node, source: str) -> str:
+    def _resolve_component_key(self, node: Node, source: bytes) -> str:
         """Resolve componentNames.X or 'X' to a key string."""
         return self._resolve_string_or_constant(node, source)
 
     def _component_key_to_class(self, key: str) -> str:
-        """Heuristic: CROPPER -> Cropper, IMAGE_LOADER -> ImageLoader."""
-        return "".join(part.capitalize() for part in key.split("_"))
+        """Heuristic: CROPPER -> Cropper, IMAGE_LOADER -> ImageLoader, freeDrawing -> FreeDrawing."""
+        return "".join(
+            part.capitalize() if part.isupper() else part[:1].upper() + part[1:]
+            for part in key.split("_")
+        )
 
     def get_command_callers(self, command_name: str) -> List[SyntheticEdge]:
         """Return all synthetic callers of a command by name."""

@@ -134,12 +134,12 @@ def test_build_graph_filters_phantom_links_and_mentions(notes_project, monkeypat
     note_nodes = {n["id"] for n in data["nodes"] if n["id"].startswith("note:")}
     code_nodes = {n["id"] for n in data["nodes"] if n["id"].startswith("func:")}
     assert note_nodes == {"note:architecture", "note:existing-note"}
-    assert code_nodes == {"func:App.load_data"}
+    assert code_nodes == {"func:src/app.py:App.load_data"}
 
     # Only valid edges
     edges = {(e["source"], e["target"], e["type"]) for e in data["edges"]}
     assert ("note:architecture", "note:existing-note", "links_to") in edges
-    assert ("note:architecture", "func:load_data", "mentions") in edges
+    assert ("note:architecture", "func:src/app.py:App.load_data", "mentions") in edges
     assert ("note:architecture", "note:missing-note", "links_to") not in edges
     assert ("note:architecture", "func:fake_func", "mentions") not in edges
 
