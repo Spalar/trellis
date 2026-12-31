@@ -111,7 +111,9 @@ def test_tools_send_one_copy_of_each_response_and_short_instructions():
             return tools, result
 
     tools, result = asyncio.run(run())
-    assert tools and all(t.output_schema is None for t in tools)
+    # The field is output_schema in fastmcp 4 and outputSchema before it.
+    schemas = [getattr(t, "output_schema", None) or getattr(t, "outputSchema", None) for t in tools]
+    assert tools and not any(schemas)
     assert result.structured_content is None and result.content[0].text
     assert len(_SERVER_INSTRUCTIONS) < 1500
     for required in ("trellis_sync_status", "trellis_analyze_impact", "trellis://skill", "_trimmed"):

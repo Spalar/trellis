@@ -69,11 +69,11 @@ def test_reregistering_an_id_to_another_folder_replaces_it_and_rebuilds(roots, m
     evicted = []
     monkeypatch.setattr(core, "evict_bridge", evicted.append)
     with TestClient(create_api_app(VERSION)) as client:
-        for folder in ("shop", "shop-v2"):
+        for count, folder in enumerate(("shop", "shop-v2"), 1):
             body = {"id": "shop-1", "path": str(root / folder)}
             assert client.post("/projects", headers=_headers(), json=body).status_code == 202
-            core.set_sync_job("shop-1", core.new_sync_job("api"))  # still building
-        _wait(lambda: built == ["shop-1", "shop-1"])
+            _wait(lambda: len(built) == count)  # the recorder has finished and written its job
+            core.set_sync_job("shop-1", core.new_sync_job("api"))  # a build in flight
 
         same = {"id": "shop-1", "path": str(root / "shop-v2")}
         again = client.post("/projects", headers=_headers(), json=same)
