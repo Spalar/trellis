@@ -14,11 +14,39 @@ import shutil
 import subprocess
 import sys
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from . import cli_parsers
-from .utils import get_code_graph_path, has_column
+from .knowledge_graph import code_node_id
+from .utils import get_code_graph_path, has_column, strip_ansi
+
+_DEFAULT_SYNC_TIMEOUT = 3600
+
+
+def _sync_timeout() -> int:
+    """Seconds an index-writing CLI command may run (TRELLIS_SYNC_TIMEOUT, default 3600)."""
+    try:
+        seconds = int(os.environ.get("TRELLIS_SYNC_TIMEOUT", ""))
+    except ValueError:
+        return _DEFAULT_SYNC_TIMEOUT
+    return seconds if seconds > 0 else _DEFAULT_SYNC_TIMEOUT
+
+
+def _drain(stream, tail: deque) -> None:
+    """Read a pipe to EOF so its writer never blocks; `tail` keeps the last lines."""
+    try:
+        for line in stream:
+            tail.append(line)
+    except (OSError, ValueError):
+        pass  # pipe closed under us
+
+
+def _links_between(nodes: List[Dict], links: List[Dict]) -> List[Dict]:
+    """The links whose source and target are both in `nodes`."""
+    ids = {n["id"] for n in nodes}
+    return [link for link in links if link["source"] in ids and link["target"] in ids]
 
 
 class CodeGraphBridge:
@@ -42,6 +70,9 @@ class CodeGraphBridge:
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
         self._req_id = 0
+        # Last lines the server logged to stderr, filled by a drain thread.
+        self._stderr_tail: deque = deque(maxlen=10)
+        self._stderr_thread: Optional[threading.Thread] = None
         # The file watcher lives in the server process, so it must be (re)armed
         # after every spawn. `start_watch` is idempotent upstream.
         self._watch_started = False
@@ -98,40 +129,51 @@ class CodeGraphBridge:
             "  3. Or specify path: CodeGraphBridge('/path', binary_path='/path/to/binary')"
         )
 
-    def _ensure_running(self) -> None:
-        """Ensure the subprocess is running."""
+    def _ensure_running_locked(self) -> None:
+        """Ensure the subprocess is running. Caller must hold ``self._lock``."""
         if self._proc is not None and self._proc.poll() is None:
             return
 
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return
+        # Check if DB is locked by another process
+        if self._is_db_locked():
+            print("[Trellis] DB is locked, cleaning up zombie processes...", file=sys.stderr)
+            self._kill_zombie_processes()
 
-            # Check if DB is locked by another process
-            if self._is_db_locked():
-                print("[Trellis] DB is locked, cleaning up zombie processes...")
-                self._kill_zombie_processes()
+        # The bridge always spawns deliberately for self.project_path — an
+        # explicit trellis_sync target, never an accidental throwaway cwd.
+        # Upstream's non-project guard would otherwise serve a 0-tool stub
+        # for markerless dirs (e.g. a workspace with no .git/package.json),
+        # breaking every RPC-backed tool. Force the real server; it creates
+        # .code-graph under the project root as usual.
+        env = os.environ.copy()
+        env["CODE_GRAPH_FORCE_PLUGIN_MCP"] = "1"
 
-            # The bridge always spawns deliberately for self.project_path — an
-            # explicit trellis_sync target, never an accidental throwaway cwd.
-            # Upstream's non-project guard would otherwise serve a 0-tool stub
-            # for markerless dirs (e.g. a workspace with no .git/package.json),
-            # breaking every RPC-backed tool. Force the real server; it creates
-            # .code-graph under the project root as usual.
-            env = os.environ.copy()
-            env["CODE_GRAPH_FORCE_PLUGIN_MCP"] = "1"
+        self._proc = subprocess.Popen(
+            [str(self.binary_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            cwd=str(self.project_path),  # Run in project directory
+            bufsize=1,  # Line buffered
+        )
+        self._watch_started = False
+        self._stderr_tail = deque(maxlen=10)
+        self._stderr_thread = threading.Thread(
+            target=_drain, args=(self._proc.stderr, self._stderr_tail), daemon=True
+        )
+        self._stderr_thread.start()
+        self._record_server_pid(self._proc.pid)
 
-            self._proc = subprocess.Popen(
-                [str(self.binary_path)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=env,
-                cwd=str(self.project_path),  # Run in project directory
-                bufsize=1,  # Line buffered
-            )
-            self._record_server_pid(self._proc.pid)
+    def _engine_log(self) -> str:
+        """The dead server's last stderr lines, formatted to end an error message."""
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(1)  # let it reach EOF
+        text = strip_ansi("".join(list(self._stderr_tail))).strip()
+        return f"\nLast engine log lines:\n{text}" if text else ""
 
     def _pidfile(self) -> Path:
         return self.code_graph_path / "trellis-server.pids"
@@ -235,6 +277,9 @@ class CodeGraphBridge:
             return True
 
     EDGE_STATE_FILE = "trellis-edge-state.json"
+    # Bump when the Python or JS edge indexers change what they write: every
+    # existing index is then re-linked once.
+    EDGE_LOGIC_VERSION = 2
     _RETRY_SECONDS = 60  # back-off after a failed re-link
 
     def ensure_fresh(self) -> None:
@@ -353,25 +398,33 @@ class CodeGraphBridge:
         # Upstream state as seen BEFORE re-linking (a re-index that lands
         # meanwhile still differs next time); Trellis edge count AFTER it.
         self._edge_fingerprint = before[:4] + after[4:] if before and after else None
-        if snapshot != previous:
+        if kinds or snapshot != previous:
             self._edge_snapshot = snapshot
             self._save_edge_state(snapshot)
 
     def _load_edge_state(self) -> Dict[str, str]:
+        """Digests of the index contents last linked by this edge logic.
+
+        {} (so the first check re-links everything once) when the state is
+        missing, unreadable or from another EDGE_LOGIC_VERSION, including
+        older files that carry no version.
+        """
         try:
             state = json.loads(
                 (self.code_graph_path / self.EDGE_STATE_FILE).read_text(encoding="utf-8")
             )
         except (OSError, ValueError):
             return {}
-        # Older versions stored a per-file map: treat it as unknown so the
-        # first check re-links once.
-        return state if isinstance(state, dict) and set(state) <= {"py", "js"} else {}
+        if not isinstance(state, dict) or state.pop("version", None) != self.EDGE_LOGIC_VERSION:
+            return {}
+        return state
 
     def _save_edge_state(self, snapshot: Dict[str, str]) -> None:
+        """Record `snapshot`, minus the kinds that failed: a restart retries those."""
+        linked = {k: v for k, v in snapshot.items() if k not in self._failed_kinds}
         try:
             (self.code_graph_path / self.EDGE_STATE_FILE).write_text(
-                json.dumps(snapshot), encoding="utf-8"
+                json.dumps({"version": self.EDGE_LOGIC_VERSION, **linked}), encoding="utf-8"
             )
         except OSError:
             pass
@@ -414,9 +467,10 @@ class CodeGraphBridge:
         Raises:
             RuntimeError: If process communication fails or times out
         """
-        self._ensure_running()
-
+        # One critical section: another thread's timeout closes the server, so
+        # it must not run between the spawn check and the call.
         with self._lock:
+            self._ensure_running_locked()
             # Arm the file watcher once per server process. Never let watcher
             # setup block real work (e.g. a secondary-mode server refuses it).
             if not self._watch_started:
@@ -424,7 +478,7 @@ class CodeGraphBridge:
                     self._rpc_locked("start_watch", timeout=30)
                     self._watch_started = True
                 except Exception:
-                    pass
+                    self._ensure_running_locked()  # a timeout closed the server
             return self._rpc_locked(tool_name, **arguments)
 
     def _rpc_locked(
@@ -449,8 +503,14 @@ class CodeGraphBridge:
 
         # Send request
         request_line = json.dumps(request) + "\n"
-        self._proc.stdin.write(request_line)
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(request_line)
+            self._proc.stdin.flush()
+        except OSError as e:
+            self._close_locked()
+            raise RuntimeError(
+                f"code-graph-mcp process closed unexpectedly{self._engine_log()}"
+            ) from e
 
         import threading
 
@@ -474,6 +534,7 @@ class CodeGraphBridge:
                 raise RuntimeError(
                     f"Tool '{tool_name}' timed out after {timeout}s. "
                     "The code-graph-mcp process may be hung. Try restarting."
+                    f"{self._engine_log()}"
                 )
 
             if result["error"]:
@@ -482,7 +543,10 @@ class CodeGraphBridge:
             response_line = result["line"]
 
             if not response_line:
-                raise RuntimeError("code-graph-mcp process closed unexpectedly")
+                self._close_locked()
+                raise RuntimeError(
+                    f"code-graph-mcp process closed unexpectedly{self._engine_log()}"
+                )
 
             try:
                 candidate = json.loads(response_line)
@@ -1308,12 +1372,14 @@ class CodeGraphBridge:
     # other command opens the index read-only and runs beside the server.
     _CLI_WRITERS = {"rebuild-index", "incremental-index", "reindex", "index"}
 
-    def _run_cli(self, *args, timeout: int = 300) -> Dict[str, Any]:
+    def _run_cli(self, *args, timeout: Optional[int] = None) -> Dict[str, Any]:
         """Run a code-graph-mcp CLI command.
 
         Index writers stop the server first (it holds the index lock) and
         keep it stopped until they finish; readers leave it running, so a
         CLI fallback no longer restarts the server and its file watcher.
+        The default timeout is 300s for readers and _sync_timeout() for
+        writers (a first index of a big repo takes 5-15 minutes).
 
         Returns a dict with stdout, stderr, returncode and success; a timeout
         or missing binary is reported as a failure, not raised.
@@ -1322,6 +1388,9 @@ class CodeGraphBridge:
         import time
 
         cmd = [str(self.binary_path)] + list(args)
+        writer = bool(args) and args[0] in self._CLI_WRITERS
+        if timeout is None:
+            timeout = _sync_timeout() if writer else 300
 
         def run():
             return subprocess.run(
@@ -1335,7 +1404,7 @@ class CodeGraphBridge:
             )
 
         try:
-            if args and args[0] in self._CLI_WRITERS:
+            if writer:
                 with self._lock:
                     self._close_locked()
                     time.sleep(0.5)  # let the OS release the index lock
@@ -1374,6 +1443,7 @@ class CodeGraphBridge:
 
     def _apply_custom_edges(self, result: Dict[str, Any]) -> None:
         """After a rebuild: Python call edges, JS augmentation, edge-state record."""
+        import time
         import traceback
 
         try:
@@ -1398,7 +1468,10 @@ class CodeGraphBridge:
             result["js_augmentor_traceback"] = traceback.format_exc()
 
         # Custom edges now match this index: record it so the next query
-        # does not re-link everything again.
+        # does not re-link everything again. A kind that failed is retried.
+        errors = {"py": "call_indexer_error", "js": "js_augmentor_error"}
+        self._failed_kinds = {kind for kind, key in errors.items() if key in result}
+        self._retry_at = time.time() + self._RETRY_SECONDS
         try:
             self._edge_snapshot = self._index_snapshot(self.code_graph_path / "index.db")
             self._save_edge_state(self._edge_snapshot)
@@ -1465,6 +1538,8 @@ class CodeGraphBridge:
     def _get_full_graph(self) -> Dict[str, Any]:
         """Get full detailed graph for small repos.
 
+        Definitions sharing a file and qualified name (getter/setter pairs,
+        redefinitions) are one node, at the first one's line.
         Queries SQLite directly to bypass MCP token limits.
         """
         import sqlite3
@@ -1526,16 +1601,22 @@ class CodeGraphBridge:
                 elif isinstance(search_result, list):
                     all_funcs = search_result
 
+        seen = set()
         for func in all_funcs:
             func_id = func.get("qualified_name") or func.get("name", "unknown")
             file_path = func.get("file_path", "")
+            node_id = code_node_id(file_path, func_id)
+            if node_id in seen:
+                continue
+            seen.add(node_id)
 
             nodes.append(
                 {
-                    "id": f"func:{func_id}",
+                    "id": node_id,
                     "type": "function",
                     "label": func.get("name", func_id),
                     "name": func.get("name", ""),
+                    "qualified_name": func_id,
                     "file_path": file_path,
                     "line": func.get("start_line", 0),
                     "kind": func.get("type", "function"),
@@ -1548,7 +1629,7 @@ class CodeGraphBridge:
                 if "/" not in file_path:
                     links.append(
                         {
-                            "source": f"func:{func_id}",
+                            "source": node_id,
                             "target": "mod:<root>",
                             "type": "belongs_to",
                         }
@@ -1569,12 +1650,13 @@ class CodeGraphBridge:
                     if best_mod:
                         links.append(
                             {
-                                "source": f"func:{func_id}",
+                                "source": node_id,
                                 "target": f"mod:{best_mod}",
                                 "type": "belongs_to",
                             }
                         )
 
+        links = _links_between(nodes, links)
         return {
             "nodes": nodes,
             "links": links,
@@ -1647,7 +1729,8 @@ class CodeGraphBridge:
                         n.qualified_name,
                         f.path as file_path,
                         n.signature,
-                        0 as caller_count
+                        0 as caller_count,
+                        n.start_line
                     FROM nodes n
                     JOIN files f ON n.file_id = f.id
                     WHERE n.type IN ('function', 'method')
@@ -1665,6 +1748,7 @@ class CodeGraphBridge:
                         "file_path": row[2],
                         "signature": row[3],
                         "caller_count": row[4],
+                        "start_line": row[5],
                     }
                     for row in cursor.fetchall()
                 ]
@@ -1676,19 +1760,24 @@ class CodeGraphBridge:
         if not hot_funcs:
             hot_funcs = pmap.get("hot_functions", [])[:20]
 
+        seen = set()
         for func in hot_funcs:
             func_name = func.get("name", "")
-            func_id = func.get("qualified_name", func_name)
-            if not func_id:
+            func_id = func.get("qualified_name") or func_name
+            node_id = code_node_id(func.get("file_path", ""), func_id)
+            if not func_id or node_id in seen:
                 continue
+            seen.add(node_id)
 
             nodes.append(
                 {
-                    "id": f"func:{func_id}",
+                    "id": node_id,
                     "type": "function",
                     "label": func_name,
                     "name": func_name,
+                    "qualified_name": func_id,
                     "file_path": func.get("file_path", ""),
+                    "line": func.get("start_line", 0),
                     "signature": func.get("signature", ""),
                     "caller_count": func.get("caller_count", 0),
                     "is_hot": True,
@@ -1701,7 +1790,7 @@ class CodeGraphBridge:
                 if "/" not in file_path:
                     links.append(
                         {
-                            "source": f"func:{func_id}",
+                            "source": node_id,
                             "target": "mod:<root>",
                             "type": "belongs_to",
                         }
@@ -1722,12 +1811,13 @@ class CodeGraphBridge:
                     if best_mod:
                         links.append(
                             {
-                                "source": f"func:{func_id}",
+                                "source": node_id,
                                 "target": f"mod:{best_mod}",
                                 "type": "belongs_to",
                             }
                         )
 
+        links = _links_between(nodes, links)
         return {
             "nodes": nodes,
             "links": links,
@@ -1751,7 +1841,9 @@ class CodeGraphBridge:
         other functions in its file.
 
         Returns:
-            {"nodes", "links", "stats", "root_function", "risk_level", "view_mode"}
+            {"nodes", "links", "stats", "root_function", "risk_level", "view_mode"},
+            plus "ambiguity" and "other_definitions" when the name is defined
+            in several places (the graph covers root_function only).
         """
         report = self.get_feature_impact(symbol, depth=depth)
         risk = report.get("risk_level", "unknown")
@@ -1769,7 +1861,7 @@ class CodeGraphBridge:
         seen = {nodes[0]["id"]}
         for impact_type, entries in groups:
             for func in entries:
-                node_id = f"func:{func['file_path']}:{func['qualified_name']}"
+                node_id = code_node_id(func["file_path"], func["qualified_name"])
                 if node_id in seen:
                     continue
                 seen.add(node_id)
@@ -1800,6 +1892,11 @@ class CodeGraphBridge:
             "risk_level": risk,
             "view_mode": "impact",
             **({"error": report["error"]} if report.get("error") else {}),
+            **(
+                {"ambiguity": report["ambiguity"], "other_definitions": report["other_definitions"]}
+                if report.get("ambiguity")
+                else {}
+            ),
         }
 
     # ------------------------------------------------------------------

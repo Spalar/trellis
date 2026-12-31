@@ -91,14 +91,20 @@ def find_symbol(
     """All definitions matching `spec`, best first.
 
     Forms: 'name', 'Class.method', 'path/file.py:name', 'file.py:Class.method',
-    'package.module.name'. Non-test definitions rank before test ones.
+    'package.module.name'. Non-test definitions rank before test ones, then
+    exact qualified names, then the most used (confident callers and importers).
     """
     file_part, name = split_symbol(spec)
     if not name:
         return []
     matches = _node_rows(conn, name, types)
     if file_part:
-        matches = [m for m in matches if _path_matches(m["file_path"], file_part)]
+        named = file_part.replace("\\", "/")
+        while named.startswith("./"):
+            named = named[2:]
+        in_file = [m for m in matches if _path_matches(m["file_path"], file_part)]
+        # An exact path wins: tools/main.py must not also pick up a root main.py.
+        matches = [m for m in in_file if m["file_path"] == named] or in_file
     elif not matches and "." in name:
         parts = name.split(".")
         for size in (1, 2):  # module.func, then module.Class.method
@@ -112,11 +118,13 @@ def find_symbol(
             ]
             if matches:
                 break
+    used = caller_counts(conn, [m["id"] for m in matches], imports=True) if len(matches) > 1 else {}
     return sorted(
         matches,
         key=lambda m: (
             is_test_path(m["file_path"]),
             m["qualified_name"] != name,
+            -used.get(m["id"], 0),
             len(m["file_path"]),
             m["line"],
         ),
@@ -249,8 +257,16 @@ def _resolved_elsewhere(conn: sqlite3.Connection, node_id: int, sources: List[in
     return found
 
 
-def caller_counts(conn: sqlite3.Connection, node_ids: Iterable[int]) -> Dict[int, int]:
-    """node id -> number of distinct confident, non-test callers."""
+def caller_counts(
+    conn: sqlite3.Connection, node_ids: Iterable[int], imports: bool = False
+) -> Dict[int, int]:
+    """node id -> number of distinct confident, non-test callers.
+
+    With `imports`, code that imports the node counts too.
+    """
+    relations, sources = "'calls'", "'function', 'method'"
+    if imports:
+        relations, sources = "'calls', 'imports'", "'function', 'method', 'module'"
     ids = list(node_ids)
     counts: Dict[int, int] = {}
     confident = confident_filter(conn)
@@ -262,10 +278,10 @@ def caller_counts(conn: sqlite3.Connection, node_ids: Iterable[int]) -> Dict[int
             FROM edges e
             JOIN nodes s ON e.source_id = s.id
             JOIN files f ON s.file_id = f.id
-            WHERE e.relation = 'calls' {confident}
+            WHERE e.relation IN ({relations}) {confident}
               AND e.target_id IN ({",".join("?" * len(chunk))})
               AND e.source_id != e.target_id
-              AND s.type IN ('function', 'method')
+              AND s.type IN ({sources})
             GROUP BY e.target_id, f.path
             """,
             chunk,

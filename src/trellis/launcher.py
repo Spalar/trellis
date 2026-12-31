@@ -83,13 +83,14 @@ def ensure_api_token(data_dir: Path = None) -> str:
 
 
 def open_browser() -> None:
-    """Open browser after short delay to let server start."""
+    """Open the UI on TRELLIS_PORT after a short delay to let the server start."""
+    url = f"http://localhost:{os.environ.get('TRELLIS_PORT', '17317')}"
 
     def _open():
         import time
 
         time.sleep(2)
-        webbrowser.open("http://localhost:17317")
+        webbrowser.open(url)
 
     thread = threading.Thread(target=_open, daemon=True)
     thread.start()

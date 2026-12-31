@@ -12,12 +12,14 @@ from __future__ import annotations
 import re
 import shutil
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Container, Dict, List, Optional, Tuple
 from datetime import datetime
 
-from .utils import get_notes_path, resolve_code_graph_db
+from .graph_queries import path_matches, split_symbol
+from .utils import get_notes_path, is_test_path, resolve_code_graph_db
 
 # Note ids become "<id>.md" filenames under the notes dir. Anything that can
 # act as a path separator or traverse directories must be rejected here, at
@@ -25,6 +27,18 @@ from .utils import get_notes_path, resolve_code_graph_db
 # and "%5C" are separators too, and pathlib discards the base for absolute
 # operands — the regex rules all of that out).
 _NOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+# Frontmatter: from a "---" first line to the next line that is only "---".
+_FRONTMATTER_RE = re.compile(r"\A---[ \t]*\n(.*?)^---[ \t]*$", re.DOTALL | re.MULTILINE)
+
+
+def code_node_id(file_path: str, qualified_name: str) -> str:
+    """Graph node id of a function: "func:<file_path>:<qualified_name>".
+
+    The part after "func:" is the 'path/file.py:Name' form the symbol lookups
+    accept. Without a file path it is just the name.
+    """
+    return f"func:{file_path}:{qualified_name}" if file_path else f"func:{qualified_name}"
 
 
 def _note_path(notes_dir: Path, note_id: str) -> Path:
@@ -48,7 +62,13 @@ class Note:
     is_code_note: bool = False  # Auto-generated from code
 
     _MENTION_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
+    # A plain word (@charge), not the domain of an email address
+    _WORD_MENTION_RE = re.compile(r"(?<![\w.+-])@([A-Za-z_]\w*)\b(?![.-]\w)")
     _FILE_MENTION_RE = re.compile(r"@([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)")
+    # path/file.py:name or path/file.py:Class.method: one exact definition
+    _PINNED_MENTION_RE = re.compile(
+        r"(?<![\w.+-])@([A-Za-z0-9_./-]+\.[A-Za-z0-9]+:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)"
+    )
     _LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
 
     @property
@@ -62,11 +82,26 @@ class Note:
 
         Filters out prose placeholders by requiring at least one code-like
         signal: dotted qualifier, underscore, file extension, CamelCase, or
-        all-caps acronym.
+        all-caps acronym. mentions_in() also accepts plain words that name
+        an indexed symbol. `@path/file.py:name` is one mention, kept whole.
         """
-        raw = set(self._MENTION_RE.findall(self.content))
-        raw.update(self._FILE_MENTION_RE.findall(self.content))
+        pinned, text = self._split_pinned()
+        raw = set(self._MENTION_RE.findall(text))
+        raw.update(self._FILE_MENTION_RE.findall(text), pinned)
         return [m for m in raw if self._is_code_like(m)]
+
+    def _split_pinned(self) -> Tuple[List[str], str]:
+        """The `path/file.py:name` mentions, and the content without them."""
+        return (
+            self._PINNED_MENTION_RE.findall(self.content),
+            self._PINNED_MENTION_RE.sub(" ", self.content),
+        )
+
+    def mentions_in(self, symbols: Container[str]) -> List[str]:
+        """`mentions` plus plain-word @mentions found in `symbols` (`@charge`)."""
+        words = set(self._WORD_MENTION_RE.findall(self._split_pinned()[1]))
+        known = self.mentions
+        return known + sorted(w for w in words.difference(known) if w in symbols)
 
     @staticmethod
     def _is_code_like(text: str) -> bool:
@@ -214,28 +249,26 @@ class NoteGraph:
         updated = ""
         is_code = False
 
-        if content.startswith("---"):
-            parts = content.split("---", 2)
-            if len(parts) >= 3:
-                frontmatter = parts[1]
-                content = parts[2].strip()
+        block = _FRONTMATTER_RE.match(content)
+        if block:
+            content = content[block.end() :].strip()
 
-                # Simple frontmatter parsing
-                for line in frontmatter.strip().split("\n"):
-                    if ":" in line:
-                        key, val = line.split(":", 1)
-                        key = key.strip()
-                        val = val.strip().strip('"').strip("'")
-                        if key == "title":
-                            title = val
-                        elif key == "tags":
-                            tags = [t.strip() for t in val.split(",") if t.strip()]
-                        elif key == "created":
-                            created = val
-                        elif key == "updated":
-                            updated = val
-                        elif key == "is_code_note":
-                            is_code = val.lower() == "true"
+            # Simple frontmatter parsing
+            for line in block.group(1).strip().split("\n"):
+                if ":" in line:
+                    key, val = line.split(":", 1)
+                    key = key.strip()
+                    val = val.strip().strip('"').strip("'")
+                    if key == "title":
+                        title = val
+                    elif key == "tags":
+                        tags = [t.strip() for t in val.split(",") if t.strip()]
+                    elif key == "created":
+                        created = val
+                    elif key == "updated":
+                        updated = val
+                    elif key == "is_code_note":
+                        is_code = val.lower() == "true"
 
         note = Note(
             id=path.stem,
@@ -315,7 +348,11 @@ class NoteGraph:
         return False
 
     def build_graph(self, include_code: bool = True) -> Dict:
-        """Build graph data for visualization."""
+        """Build graph data for visualization.
+
+        A mention links to one code node: `@path/file.py:name` to that
+        definition, a name shared by several to the one _code_targets picks.
+        """
         nodes = []
         edges = []
         unresolved_links: List[Dict[str, str]] = []
@@ -345,8 +382,12 @@ class NoteGraph:
             )
 
         # Add code nodes if requested
+        code_nodes: List[Dict] = []
+        code_targets: Dict[str, str] = {}
         if include_code:
-            nodes.extend(self._get_code_nodes(existing_symbols))
+            code_nodes = self._get_code_nodes(existing_symbols)
+            nodes.extend(code_nodes)
+            code_targets = self._code_targets(code_nodes)
 
         # Build edges from links and mentions
         for note_id, note in self.notes.items():
@@ -364,22 +405,25 @@ class NoteGraph:
                 else:
                     unresolved_links.append({"source": note_id, "target": link})
 
-            # @mentions - only link to symbols that exist in the code graph
-            for mention in note.mentions:
-                if mention in existing_symbols:
+            # @mentions - only link to code nodes that are in this graph
+            linked = set()
+            for mention in note.mentions_in(existing_symbols):
+                target = code_targets.get(mention) or self._pinned_target(mention, code_nodes)
+                if not target:
+                    unresolved_mentions.append({"source": note_id, "target": mention})
+                elif target not in linked:
+                    linked.add(target)
                     edges.append(
                         {
                             "source": f"note:{note_id}",
-                            "target": f"func:{mention}",
+                            "target": target,
                             "type": "mentions",
                         }
                     )
-                else:
-                    unresolved_mentions.append({"source": note_id, "target": mention})
 
         # Add code edges (functions belong to features)
         if include_code:
-            edges.extend(self._get_code_edges(existing_symbols))
+            edges.extend(self._get_code_edges(code_targets))
 
         return {
             "nodes": nodes,
@@ -401,53 +445,56 @@ class NoteGraph:
             return symbols
 
         try:
-            conn = sqlite3.connect(str(db_path))
-            cursor = conn.cursor()
-            cursor.execute(
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT n.name, n.qualified_name
+                    FROM nodes n
+                    WHERE n.type IN ('function', 'method', 'class')
                 """
-                SELECT n.name, n.qualified_name
-                FROM nodes n
-                WHERE n.type IN ('function', 'method', 'class')
-            """
-            )
-            for name, qname in cursor.fetchall():
+                ).fetchall()
+            for name, qname in rows:
                 if name:
                     symbols.add(name)
                 if qname:
                     symbols.add(qname)
-            conn.close()
         except Exception:
             pass
 
         return symbols
 
     def _get_code_nodes(self, existing_symbols: set[str]) -> List[Dict]:
-        """Get code function nodes from code-graph-mcp."""
+        """Get code function nodes from code-graph-mcp.
+
+        Definitions sharing a file and qualified name (getter/setter pairs,
+        redefinitions) are one node, at the first one's line.
+        """
         db_path = resolve_code_graph_db(str(self.project_path))
         code_nodes = []
 
         if db_path.exists():
-            conn = sqlite3.connect(str(db_path))
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT n.name, n.qualified_name, f.path, n.start_line, n.end_line, n.type
-                FROM nodes n
-                JOIN files f ON n.file_id = f.id
-                WHERE n.type IN ('function', 'method')
-            """)
+            with closing(sqlite3.connect(str(db_path))) as conn:
+                rows = conn.execute("""
+                    SELECT n.name, n.qualified_name, f.path, n.start_line, n.end_line, n.type
+                    FROM nodes n
+                    JOIN files f ON n.file_id = f.id
+                    WHERE n.type IN ('function', 'method')
+                    ORDER BY f.path, n.start_line
+                """).fetchall()
 
             seen = set()
-            for row in cursor.fetchall():
+            for row in rows:
                 name = row[0]
                 qname = row[1] or name
-                if qname in seen:
-                    continue
-                seen.add(qname)
                 file_path = row[2]
+                node_id = code_node_id(file_path, qname)
+                if node_id in seen:
+                    continue
+                seen.add(node_id)
 
                 code_nodes.append(
                     {
-                        "id": f"func:{qname}",
+                        "id": node_id,
                         "type": "function",
                         "label": name,
                         "name": name,
@@ -457,11 +504,41 @@ class NoteGraph:
                     }
                 )
 
-            conn.close()
-
         return code_nodes
 
-    def _get_code_edges(self, existing_symbols: set[str]) -> List[Dict]:
+    @staticmethod
+    def _code_targets(code_nodes: List[Dict]) -> Dict[str, str]:
+        """Name or qualified name -> id of the code node it refers to.
+
+        A name shared by several nodes means the non-test one, then the first
+        by file and line. An exact qualified name wins over a bare name.
+        """
+        ranked = sorted(
+            code_nodes, key=lambda n: (is_test_path(n["file_path"]), n["file_path"], n["line"])
+        )
+        targets: Dict[str, str] = {}
+        for key in ("qualified_name", "name"):
+            for node in ranked:
+                targets.setdefault(node[key], node["id"])
+        return targets
+
+    def _pinned_target(self, mention: str, code_nodes: List[Dict]) -> Optional[str]:
+        """Id of the node a `path/file.py:name` mention pins, None if there is none.
+
+        The path may be a suffix (`file.py:name`); an exact path wins. A colon
+        that merely follows a plain mention (`@Billing.charge:note`) is ignored.
+        """
+        file_part, name = split_symbol(mention)
+        if not file_part:
+            return None
+        in_file = [n for n in code_nodes if n["file_path"] == file_part] or [
+            n for n in code_nodes if path_matches(n["file_path"], file_part)
+        ]
+        if not in_file:
+            return self._code_targets(code_nodes).get(file_part)
+        return self._code_targets(in_file).get(name)
+
+    def _get_code_edges(self, code_targets: Dict[str, str]) -> List[Dict]:
         """Get edges between code and notes."""
         edges = []
 
@@ -470,11 +547,11 @@ class NoteGraph:
             if note.is_code_note:
                 # Extract function name from note ID (e.g., "func-CodeGraphBridge")
                 func_name = note_id.replace("func-", "").replace("-", ".")
-                if func_name in existing_symbols:
+                if func_name in code_targets:
                     edges.append(
                         {
                             "source": f"note:{note_id}",
-                            "target": f"func:{func_name}",
+                            "target": code_targets[func_name],
                             "type": "documents",
                         }
                     )

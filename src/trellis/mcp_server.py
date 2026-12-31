@@ -46,21 +46,17 @@ MAX_DIFF_FILES = int(os.environ.get("TRELLIS_MAX_DIFF_FILES", "50"))
 MAX_DIFF_FUNCTIONS = int(os.environ.get("TRELLIS_MAX_DIFF_FUNCTIONS", "25"))
 
 _SERVER_INSTRUCTIONS = """\
-Trellis: graph-based code analysis and knowledge management for this workspace.
+Trellis: graph-based code analysis and knowledge notes for this workspace.
 
-Getting started:
-1. Projects are indexed by the operator, not by you: trellis_sync is not exposed as a tool. Before working on a project, call trellis_sync_status(project_id=...). If there is no index yet, ask the operator to index it: `trellis sync <repo_path> --project-id <id>` (headless CLI). The index then stays fresh automatically — the graph server watches the repo and re-indexes edited files on its own. Re-indexing is needed only after large external changes (big pulls, branch switches).
-2. Check the project_md status (trellis_sync_status reports it). If "missing", create <repo root>/project.md BEFORE any feature-level work. Format (parsed strictly): one "## Feature: <Name>" section per feature, containing a plain-text description paragraph, then "### Decisions" ("- DEC-001: decision (because: rationale)" with nested "- Constraint: ..."), "### Files" (glob patterns, one per line, e.g. src/auth/**), and "### Dependencies" ("- Feature: <Other Feature>"). Other layouts (tables, "- **Description**:" bullets) are ignored.
-3. Explore with trellis_list_modules and trellis_search_code; inspect symbols with trellis_get_function; understand features with trellis_feature_info.
-4. Before modifying any function, run trellis_analyze_impact on it. The graph reflects your edits automatically — just re-analyze.
-5. Document decisions and feature architecture with trellis_create_note (wiki links [[Note]], code mentions @function).
+1. Start with trellis_sync_status(project_id=...). Projects are indexed by the operator, not by you (trellis_sync is not exposed as a tool): if there is no index, ask them to run `trellis sync <repo_path> --project-id <id>`. The index then follows your edits automatically.
+2. If project_md is "missing", create <repo root>/project.md before feature-level work; the status response gives the exact format.
+3. Explore with trellis_list_modules, trellis_search_code, trellis_get_function and trellis_feature_info.
+4. Before modifying a function, run trellis_analyze_impact on it.
+5. Record decisions with trellis_create_note ([[Note]] links, @function mentions).
 
-Long-running calls:
-- Tool calls run ASYNC on the server: a long call won't block other projects' trellis calls, but each call returns ONLY when its work is done, and calls on the SAME project queue one at a time.
-- Analysis tools on very large projects (trellis_get_graph, trellis_tour, trellis_project_health) can take a minute or more — run them in BACKGROUND mode (your harness's run_in_background/async option) and keep working; the harness notifies you when the result is ready. Never poll in a loop, interrupt, cancel, or re-issue a pending call — it is still running server-side, and duplicates queue behind it (MCP error -32001).
-- If a call fails with "not indexed" or an empty graph, the project has no index: ask the operator to run `trellis sync` (see step 1) and check trellis_sync_status until it reports completed.
+trellis_get_graph, trellis_tour and trellis_project_health can take a minute on large projects: run them in the background and never re-issue a pending call. A response too large for the budget is shortened, not refused: its "_trimmed" entry says what was cut and how to narrow the query.
 
-The full skill document — complete workflow, project.md template, and tool reference — is available as the MCP resource "trellis://skill". Fetch it if the trellis-mcp skill is not installed in your agent.
+Full workflow and project.md template: MCP resource "trellis://skill".
 """
 
 _SKILL_FALLBACK = """\
@@ -111,9 +107,11 @@ class _UsageRecordingMiddleware(Middleware):
         arguments = getattr(message, "arguments", None) or {}
         project_id = arguments.get("project_id", "") if isinstance(arguments, dict) else ""
         ok = True
+        chars = 0
         try:
             result = await call_next(context)
             ok = not bool(getattr(result, "isError", False))
+            chars = sum(len(getattr(c, "text", "") or "") for c in getattr(result, "content", None) or [])
             return result
         except Exception:
             ok = False
@@ -127,6 +125,7 @@ class _UsageRecordingMiddleware(Middleware):
                     project_id,
                     ok,
                     (time.perf_counter() - start) * 1000,
+                    chars,
                 )
             except Exception:
                 pass
@@ -207,7 +206,9 @@ def _module_overview(bridge, module_path: str) -> Dict[str, Any]:
     }
 
 
-def _trace_path(bridge, db_path, from_feature: str, to_feature: str) -> Dict[str, Any]:
+def _trace_path(
+    bridge, db_path, from_feature: str, to_feature: str, limit: int = 20
+) -> Dict[str, Any]:
     """Call/import edges between two features or module paths (runs in a thread).
 
     File sets go into temp tables, so large features don't hit SQLite's
@@ -251,18 +252,19 @@ def _trace_path(bridge, db_path, from_feature: str, to_feature: str) -> Dict[str
                 JOIN files tf ON t.file_id = tf.id
                 WHERE e.relation IN ('calls', 'imports') {confident} AND {where}
                   AND sf.path != tf.path
-                LIMIT {limit}
+                LIMIT {limit + 1}
                 """
-            )
+            ).fetchall()
             # 'src_file:caller -> dst_file:callee (relation)'; <module> = file level.
+            # One row past the limit tells whether more exist.
             return [f"{r[0]}:{r[2]} -> {r[1]}:{r[4]} ({r[3]})" for r in rows]
 
         in_from = "sf.path IN (SELECT path FROM t_from)"
         to_in = "tf.path IN (SELECT path FROM t_to)"
         outside = "NOT IN (SELECT path FROM t_from UNION SELECT path FROM t_to)"
-        direct = edges(f"{in_from} AND {to_in}", 20)
-        outbound = edges(f"{in_from} AND tf.path {outside}", 10)
-        inbound = edges(f"sf.path {outside} AND {to_in}", 10)
+        direct = edges(f"{in_from} AND {to_in}", limit)
+        outbound = edges(f"{in_from} AND tf.path {outside}", limit // 2)
+        inbound = edges(f"sf.path {outside} AND {to_in}", limit // 2)
 
     return {
         "from_feature": from_feature,
@@ -272,11 +274,13 @@ def _trace_path(bridge, db_path, from_feature: str, to_feature: str) -> Dict[str
         "from_files_sample": sorted(from_files)[:5],
         "to_files_sample": sorted(to_files)[:5],
         "shared_files": sorted(from_files & to_files)[:10],
-        "direct_connections": direct,
-        "direct_connection_count": len(direct),
-        "direct_connections_truncated": len(direct) >= 20,
-        "outbound_intermediate": outbound,
-        "inbound_intermediate": inbound,
+        "direct_connections": direct[:limit],
+        "direct_connection_count": len(direct[:limit]),
+        "direct_connections_truncated": len(direct) > limit,
+        "outbound_intermediate": outbound[: limit // 2],
+        "outbound_intermediate_truncated": len(outbound) > limit // 2,
+        "inbound_intermediate": inbound[: limit // 2],
+        "inbound_intermediate_truncated": len(inbound) > limit // 2,
     }
 
 
@@ -303,9 +307,7 @@ def create_mcp_server(version: str) -> FastMCP:
     _set_sync_job = core.set_sync_job
     _now_iso = core.now_iso
     _project_sync_summary = core.project_sync_summary
-    MAX_CODE_CONTENT_CHARS = core.MAX_CODE_CONTENT_CHARS
     MAX_NOTE_CONTENT_CHARS = core.MAX_NOTE_CONTENT_CHARS
-    MAX_IMPACT_CALLERS = 50
 
     mcp = FastMCP(
         "trellis-core",
@@ -406,6 +408,8 @@ def create_mcp_server(version: str) -> FastMCP:
                 sync_result = await asyncio.to_thread(bridge.incremental_sync)
             else:
                 sync_result = await asyncio.to_thread(bridge.sync_project)
+            if not sync_result.get("success"):
+                raise RuntimeError(core.sync_failure_detail(sync_result))
 
             # After sync, we need a fresh bridge since the old one closed its process
             await asyncio.to_thread(core.evict_bridge, cache_key)
@@ -464,9 +468,9 @@ def create_mcp_server(version: str) -> FastMCP:
                 _set_sync_job(job_key, job)
 
     if SYNC_TOOL_ENABLED:
-        mcp.tool()(trellis_sync)
+        mcp.tool(output_schema=None)(trellis_sync)
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_sync_status(
         project_id: str = "",
     ) -> str:
@@ -501,7 +505,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_module_overview(
         project_id: str = "",
         module_path: str = "",
@@ -524,11 +528,12 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_analyze_impact(
         project_id: str = "",
         function_path: str = "",
         depth_mode: str = "standard",
+        max_callers: int = 50,
     ) -> str:
         """Analyze impact of changing a function: who calls it, and which
         project.md features, decisions and constraints that touches.
@@ -546,6 +551,9 @@ def create_mcp_server(version: str) -> FastMCP:
         depth_mode: 'standard' (direct callers) or 'deep' (also callers of
         callers, up to 3 levels, in indirect_callers).
 
+        max_callers caps each caller list (counts are always complete); raise
+        it when callers_truncated is true and you need every call site.
+
         Example:
           trellis_analyze_impact(project_id='my-api', function_path='services/billing.py:charge')
         """
@@ -555,6 +563,8 @@ def create_mcp_server(version: str) -> FastMCP:
         try:
             bridge = _get_bridge(project_id)
             depth = 3 if depth_mode == "deep" else 1
+            cap = max(1, max_callers)
+            side_cap = 10 if max_callers == 50 else cap  # test and by-name callers
             report = await asyncio.to_thread(bridge.get_feature_impact, function_path, depth=depth)
             if not report.get("found", True):
                 return _dump({k: report[k] for k in ("symbol", "error", "hint")})
@@ -566,21 +576,23 @@ def create_mcp_server(version: str) -> FastMCP:
             result = {
                 "symbol": function_path,
                 "resolved": report.get("resolved"),
+                "ambiguity": report.get("ambiguity") or None,
                 "other_definitions": report.get("other_definitions", []),
                 "risk_level": report.get("risk_level", "unknown"),
                 "risk_note": report.get("risk_note") or None,
                 "caller_count": len(callers),
-                "callers": _brief(callers, MAX_IMPACT_CALLERS),
-                "callers_truncated": len(callers) > MAX_IMPACT_CALLERS,
+                "callers": _brief(callers, cap),
+                "callers_truncated": len(callers) > cap,
                 "test_caller_count": len(tests),
-                "test_callers": _brief(tests, 10),
+                "test_callers": _brief(tests, side_cap),
                 "ambiguous_caller_count": len(ambiguous),
-                "ambiguous_callers": _brief(ambiguous, 10),
+                "ambiguous_callers": _brief(ambiguous, side_cap),
                 "indirect_caller_count": len(indirect),
                 "indirect_callers": [
                     f"depth {c['depth']}: {c['file_path']}:{c['line']} {c['qualified_name']}"
-                    for c in indirect[:MAX_IMPACT_CALLERS]
+                    for c in indirect[:cap]
                 ],
+                "indirect_callers_truncated": len(indirect) > cap,
                 "affected_functions": report.get("affected_functions_count", 0),
                 "affected_files": report.get("affected_files_count", 0),
                 "feature_impacts": [
@@ -607,10 +619,12 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_get_function(
         project_id: str = "",
         function_path: str = "",
+        include_source: bool = True,
+        from_line: int = 0,
     ) -> str:
         """Get details (location, signature, source) for a function or class.
 
@@ -626,50 +640,22 @@ def create_mcp_server(version: str) -> FastMCP:
         it calls) and callers (confident, non-test), as 'path:line name'
         lines, so one call covers source and neighbours. Use
         trellis_analyze_impact for the full caller set and feature impact.
+
+        Source longer than the per-call budget is cut on a line boundary:
+        code_lines says which lines are shown and 'more' gives the from_line
+        to pass for the next part. include_source=False returns everything
+        but the source (signature, location, callers, callees).
         """
-        from src.trellis import graph_queries as gq
-
-        def _lines(entries, cap):
-            return [f"{c['file_path']}:{c['line']} {c['qualified_name']}" for c in entries[:cap]]
-
-        def _lookup(bridge):
-            bridge.ensure_fresh()
-            node = bridge.lookup_symbol(function_path)
-            file_part, name = gq.split_symbol(function_path)
-            if node is None:
-                # Not a function/class in the index (a constant, interface,
-                # type...): ask upstream, and keep only a hit in the named file.
-                node = bridge.upstream_ast_node(name, file_path=file_part or None)
-                found_in = (node or {}).get("file_path", "") if isinstance(node, dict) else ""
-                if file_part and not (found_in and gq.path_matches(found_in, file_part)):
-                    node = None
-            if not isinstance(node, dict) or not node.get("name"):
-                return {"error": f"Function '{function_path}' not found in index"}
-            return node
-
         try:
             bridge = _get_bridge(project_id)
-            node = await asyncio.to_thread(_lookup, bridge)
-
-            # Cap source payload so large functions don't flood the context
-            if isinstance(node, dict) and isinstance(node.get("code_content"), str):
-                node["code_content"] = _truncate(
-                    node["code_content"], MAX_CODE_CONTENT_CHARS
-                )
-            node.pop("source", None)
-            if isinstance(node.get("callers"), list):
-                callers, callees = node.pop("callers"), node.pop("callees", [])
-                node["caller_count"] = len(callers)
-                node["callers"] = _lines(callers, 15)
-                node["callees"] = _lines(callees, 30)
-                if len(callees) > 30:
-                    node["callees_truncated"] = True
-
+            node = await asyncio.to_thread(
+                core.symbol_details, bridge, function_path, include_source, from_line
+            )
             return _dump(node)
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_search_code(
         project_id: str = "",
         query: str = "",
@@ -691,7 +677,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_ast_search(
         project_id: str = "",
         query: str = "",
@@ -726,7 +712,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_list_modules(
         project_id: str = "",
     ) -> str:
@@ -752,7 +738,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_feature_info(
         project_id: str = "",
         feature_name: str = "",
@@ -771,6 +757,8 @@ def create_mcp_server(version: str) -> FastMCP:
             # Cap note payload so long architecture notes don't flood the context
             note = info.get("note")
             if isinstance(note, dict) and isinstance(note.get("content"), str):
+                if len(note["content"]) > MAX_NOTE_CONTENT_CHARS:
+                    note["content_truncated"] = f"full text: trellis_get_note(note_id='{note.get('id')}')"
                 note["content"] = _truncate(note["content"], MAX_NOTE_CONTENT_CHARS)
             if isinstance(note, dict):
                 note.pop("related_notes", None)  # same list as info["related_notes"]
@@ -793,18 +781,20 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_trace_path(
         project_id: str = "",
         from_feature: str = "",
         to_feature: str = "",
+        limit: int = 20,
     ) -> str:
         """Trace dependency paths between two features or code modules.
 
         Accepts either project.md feature names (e.g. 'Icons') or code module paths
         (e.g. 'apps/image-editor/src/js/ui'). Returns direct and one-hop indirect
         call/import edges between them, as 'src_file:caller -> dst_file:callee
-        (relation)' lines.
+        (relation)' lines. limit caps direct connections (half of it each for
+        the outbound and inbound lists); the *_truncated flags say when more exist.
 
         Example:
           trellis_trace_path(project_id='tui.image-editor', from_feature='Icons', to_feature='Graphics')
@@ -817,11 +807,11 @@ def create_mcp_server(version: str) -> FastMCP:
                     {"error": "No code-graph database found. Run trellis sync first."}
                 )
 
-            return _dump(await asyncio.to_thread(_trace_path, bridge, db_path, from_feature, to_feature))
+            return _dump(await asyncio.to_thread(_trace_path, bridge, db_path, from_feature, to_feature, max(2, limit)))
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_get_graph(
         project_id: str = "",
         max_nodes: int = 200,
@@ -844,7 +834,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_tour(
         project_id: str = "",
         path: str = "",
@@ -887,7 +877,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_trace_http_route(
         project_id: str = "",
         route_path: str = "",
@@ -912,7 +902,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_project_health(
         project_id: str = "",
         limit: int = 15,
@@ -992,7 +982,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_detect_hotspots(
         project_id: str = "",
         limit: int = 20,
@@ -1330,9 +1320,9 @@ def create_mcp_server(version: str) -> FastMCP:
 
     # Diff analysis is opt-in: broad diffs time out and flood the agent context.
     if DIFF_ANALYSIS_ENABLED:
-        mcp.tool()(trellis_analyze_diff)
+        mcp.tool(output_schema=None)(trellis_analyze_diff)
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_get_boundary_map(
         project_id: str = "",
     ) -> str:
@@ -1370,7 +1360,7 @@ def create_mcp_server(version: str) -> FastMCP:
     # Knowledge Graph Tools
     # ------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_create_note(
         project_id: str = "",
         note_id: str = "",
@@ -1406,7 +1396,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_get_note(
         project_id: str = "",
         note_id: str = "",
@@ -1438,7 +1428,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_search_notes(
         project_id: str = "",
         query: str = "",
@@ -1470,7 +1460,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_delete_note(
         project_id: str = "",
         note_id: str = "",
@@ -1494,7 +1484,7 @@ def create_mcp_server(version: str) -> FastMCP:
         except Exception as e:
             return _dump({"error": str(e)})
 
-    @mcp.tool()
+    @mcp.tool(output_schema=None)
     async def trellis_knowledge_graph(
         project_id: str = "",
         include_code: bool = False,

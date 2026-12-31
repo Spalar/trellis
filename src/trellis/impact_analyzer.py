@@ -16,6 +16,7 @@ from .feature_impact import (
     FeatureImpact,
     ProjectContextParser,
     analyze_feature_risks,
+    violates_must_not,
 )
 from .utils import resolve_code_graph_db
 
@@ -75,11 +76,20 @@ class ImpactAnalyzer:
             risk_level = self._calculate_risk(len(found["ambiguous"]), len(unsure_files), feature_impacts)
             risk_note = "No confirmed callers; risk is based on unconfirmed (ambiguous) callers."
 
+        ambiguity = ""
+        if len(matches) > 1:
+            ambiguity = (
+                f"'{symbol}' is defined in {len(matches)} places. This report covers only "
+                f"{gq.describe(root)}: the callers and risk of the others are not included. "
+                "To analyse another, pass its entry from other_definitions as the symbol."
+            )
+
         return {
             "symbol": symbol,
             "found": True,
             "resolved": gq.describe(root),
             "line": root["line"],
+            "ambiguity": ambiguity,
             "other_definitions": [gq.describe(m) for m in matches[1:10]],
             "risk_level": risk_level,
             "risk_note": risk_note,
@@ -210,10 +220,8 @@ class ImpactAnalyzer:
         # Check constraints
         source = node.get("source", "")
         for constraint in feature.constraints:
-            if "must not" in constraint.lower():
-                forbidden = constraint.lower().split("must not")[-1].strip()
-                if forbidden in source.lower():
-                    warnings.append(f"DIVERGENCE: May violate constraint: {constraint}")
+            if violates_must_not(constraint, source):
+                warnings.append(f"DIVERGENCE: May violate constraint: {constraint}")
 
         if feature.status == "deprecated":
             warnings.append(

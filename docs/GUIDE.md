@@ -27,7 +27,7 @@ Trellis is a **dual-knowledge system** that combines code analysis with document
 - **Use for**: Understanding structure, tracing impact, finding hotspots
 
 ### Doc Graph (Your Knowledge)
-- **Source**: Markdown notes in `.trellis/notes/`
+- **Source**: Markdown notes in the Trellis data directory (see [Storage](#storage))
 - **Contains**: Feature specs, decisions, knowledge, divergence tracking
 - **Use for**: Capturing why decisions were made, tracking technical debt, onboarding
 
@@ -52,7 +52,7 @@ MCP over HTTP instead of stdio: `TRELLIS_TRANSPORT=http python server.py mcp`.
 
 ```bash
 # Index current directory
-python server.py sync .
+python server.py sync . --project-id my-project
 ```
 
 ### 3. Open the Visualizer
@@ -139,12 +139,21 @@ Handles user authentication and session management.
 - Rate limiting: 5 attempts per minute
 ```
 
+`### Files` takes one glob pattern per line, written as a `- pattern` bullet
+(plain lines without the bullet are accepted too). Use forward slashes and
+paths relative to the repo root.
+
 ## API Endpoints
 
 ### Graph Data
 - `GET /graph/{project_id}` - Full or simplified graph
 - `GET /graph/{project_id}/impact/{symbol}` - Impact graph
-- `GET /graph/{project_id}/search?q={query}` - Symbol search
+- `POST /graph/{project_id}/sync` - Rebuild the index of a registered project (`?background=true` answers 202 at once)
+- `GET /projects/{project_id}/search?q={query}&limit={n}` - Code search (`source=false` omits source)
+- `GET /projects/{project_id}/symbol/{symbol}?from_line={n}` - One symbol with callers, callees and paged source
+- `POST /projects` - Register a repo and index it in the background (needs `TRELLIS_PROJECT_ROOTS`; see docs/INTEGRATION.md)
+
+An id that is not a registered project answers `404` with `"code": "unknown_project"`.
 
 ### Knowledge Graph
 - `GET /knowledge-graph/{project_id}` - Notes + code nodes
@@ -164,7 +173,7 @@ Handles user authentication and session management.
 ### Code Graph Tools
 | Tool | When to Use |
 |------|-------------|
-| `trellis_sync` | At start of session, after code changes |
+| `trellis_sync_status` | At start of session: is the project indexed? If not, the operator runs `trellis sync <repo> --project-id <id>` (`trellis_sync` itself is **disabled by default**, `TRELLIS_ENABLE_MCP_SYNC=1`) |
 | `trellis_list_modules` | Understand project directory structure |
 | `trellis_search_code` | Find functions or classes by keyword |
 | `trellis_get_function` | Inspect a function's signature and source |
@@ -189,12 +198,12 @@ Handles user authentication and session management.
 | `trellis_analyze_diff` | **Disabled by default** (`TRELLIS_ENABLE_DIFF_ANALYSIS=1`); prefer `trellis_analyze_impact` per changed function |
 | `trellis_get_boundary_map` | Identify module boundaries |
 
-> All tool responses are compact JSON capped at `TRELLIS_MAX_RESPONSE_CHARS` (default 50000). Oversized responses return a `response_too_large` error — narrow the query instead.
+> All tool responses are compact JSON capped at `TRELLIS_MAX_RESPONSE_CHARS` (default 50000). An oversized response is shortened to fit (longest lists first, from the tail) and its `_trimmed` entry says what was cut — narrow the query to see the rest.
 
 ## Setup
 
 ### Prerequisites
-- Python 3.11+
+- Python 3.10+ (3.11+ for `scripts/build_linux_release.py`)
 - Rust toolchain (for building code-graph-mcp)
 
 ### Install
@@ -277,22 +286,23 @@ Response includes:
 
 ```
 project/
-├── .code-graph/         # Symlink to trellis data directory
+├── .code-graph/         # Code index of this repository
 │   └── index.db         # Code Graph (SQLite)
-├── project.md           # Feature specifications
-└── .gitignore           # .code-graph is ignored
+└── project.md           # Feature specifications
 
-# Trellis data directory (~/.trellis/)
+# Trellis data directory (~/.trellis/, or TRELLIS_DATA_DIR)
 .trellis/
 ├── projects/
-│   ├── {project-id}/
-│   │   ├── .code-graph/     # Code Graph (SQLite)
+│   ├── {project}/
+│   │   ├── project.json     # Registry entry: path of the repository
+│   │   ├── sync_status.json # State of the last sync
 │   │   └── .trellis/notes/  # Doc Graph (markdown files)
 │   └── ...
+└── usage.json               # MCP usage statistics
 ```
-**Note**: By default, `.code-graph` data is stored in the trellis data directory (`~/.trellis/projects/{project-id}/`) to avoid polluting your project directories. A symlink or junction is created in your project directory so code-graph-mcp can find it. If symlink creation fails (e.g., on Windows without permissions), data stays in the project directory as a fallback.
+**Note**: The index lives in the repository it describes. A symlinked or junctioned `.code-graph` is refused by the engine; links left by old Trellis versions are removed on the next sync. Notes are stored under the repository's folder name, so checkouts with the same name share them.
 
-**Git**: `.code-graph` is automatically added to `.gitignore` and should never be committed. It's generated data that is re-created by running `trellis_sync`.
+**Git**: `.code-graph` is generated data and should never be committed; the engine adds it to the repository's local ignore file (`.git/info/exclude`). Re-create it with `trellis sync <repo> --project-id <id>`.
 
 ## Tips
 

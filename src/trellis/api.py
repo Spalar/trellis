@@ -12,6 +12,7 @@ serves the UI at "/" on the same origin.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from pathlib import Path
@@ -21,11 +22,47 @@ from starlette.responses import JSONResponse
 
 from src.trellis import core
 
+_MAX_REGISTRATION_BYTES = 8192
+_builds: set = set()  # background index builds, held so they are not collected mid-run
+
+
+def _failure(error: Exception) -> JSONResponse:
+    """JSON error for a failed route: 404 for an unknown project, else 500."""
+    if isinstance(error, core.UnknownProjectError):
+        return JSONResponse({"error": str(error), "code": "unknown_project"}, status_code=404)
+    return JSONResponse({"error": str(error)}, status_code=500)
+
+
+def _start_build(project_id: str) -> tuple:
+    """Start a full index build in the background unless one is running.
+
+    Returns (started, sync job). Must be called on the event loop.
+    """
+    job = core.sync_jobs.get(project_id)
+    if job and job.get("state") == "running":
+        return False, job
+    return True, _new_build(project_id)
+
+
+def _new_build(project_id: str) -> dict:
+    """Record a running sync job and start the full index in a worker thread."""
+    job = core.new_sync_job("api")
+    core.set_sync_job(project_id, job)
+    task = asyncio.create_task(asyncio.to_thread(core.run_index_build, project_id, job))
+    _builds.add(task)
+    task.add_done_callback(_builds.discard)
+    return job
+
 
 def create_api_app(version: str) -> FastAPI:
-    """Build the FastAPI backend app with every REST endpoint registered."""
+    """Build the FastAPI backend app with every REST endpoint registered.
+
+    Modules named in TRELLIS_PLUGINS add their own routes last (see
+    core.load_plugins).
+    """
     app = FastAPI(title="trellis-api", version=version)
     app.add_middleware(core.LocalHttpGuard)
+    core.fail_interrupted_builds()
 
     @app.get("/health")
     async def health():
@@ -40,26 +77,100 @@ def create_api_app(version: str) -> FastAPI:
             graph = await asyncio.to_thread(bridge.get_graph_for_visualizer)
             return JSONResponse(graph)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/projects/{project_id}/search")
-    async def project_search(project_id: str, q: str = "", limit: int = 10):
+    async def project_search(project_id: str, q: str = "", limit: int = 10, source: bool = True):
         """Keyword/semantic code search over one project (REST equivalent of
         the trellis_search_code MCP tool; falls back to full-text search when
-        the index has no embeddings)."""
+        the index has no embeddings).
+
+        Each hit's code_content holds whole lines read from the file. A
+        long one is cut on a line boundary and then carries code_lines
+        ("shown of whole") and a "more" hint; read the rest via
+        GET /projects/{id}/symbol/{symbol}.
+        source=false leaves the source out.
+        """
         try:
             bridge = core.get_bridge(project_id)
-            results = await asyncio.to_thread(bridge.search, q, limit=limit)
-            return JSONResponse({"results": results})
+
+            def run():
+                return core.with_source(bridge, bridge.search(q, limit=limit), source)
+
+            return JSONResponse({"results": await asyncio.to_thread(run)})
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
+
+    @app.get("/projects/{project_id}/symbol/{symbol:path}")
+    async def project_symbol(project_id: str, symbol: str, from_line: int = 0, source: bool = True):
+        """One symbol's location, signature, callers, callees and source (REST
+        equivalent of trellis_get_function). Long source comes in parts: pass
+        the from_line the "more" hint names. 200 with "error" when not found.
+        """
+        try:
+            bridge = core.get_bridge(project_id)
+            node = await asyncio.to_thread(core.symbol_details, bridge, symbol, source, from_line)
+            return JSONResponse(node)
+        except Exception as e:
+            return _failure(e)
+
+    @app.post("/projects")
+    async def project_register(request: Request):
+        """Register a repo under an id and start indexing it in the background.
+
+        Body: {"id", "path"}; the path must be a folder inside one of
+        TRELLIS_PROJECT_ROOTS (the route answers 403 while that is unset).
+        202 {"id", "path", "registered", "sync"}; poll GET /projects/{id}
+        for the build's state. Registering the same folder again while its
+        build runs reports that build; a different folder under the same id
+        replaces the registration and starts a fresh build.
+        """
+        if not core.project_roots():
+            return JSONResponse(
+                {"error": "Registration over REST is off: set TRELLIS_PROJECT_ROOTS."},
+                status_code=403,
+            )
+        body = await request.body()
+        if len(body) > _MAX_REGISTRATION_BYTES:
+            return JSONResponse({"error": "Request body too large."}, status_code=413)
+        try:
+            project_id, repo = core.checked_registration(json.loads(body))
+        except ValueError as e:  # includes malformed JSON
+            return JSONResponse({"error": str(e)}, status_code=400)
+        from src.trellis.utils import list_registered_projects, register_project
+
+        path = str(repo)
+        registered = await asyncio.to_thread(list_registered_projects)
+        job = core.sync_jobs.get(project_id)  # read after the await, so a build started meanwhile is seen
+        if not (registered.get(project_id) == path and job and job.get("state") == "running"):
+            await asyncio.to_thread(core.evict_bridge, project_id)  # the id may have named another folder
+            await asyncio.to_thread(register_project, project_id, path)
+            if (await asyncio.to_thread(list_registered_projects)).get(project_id) != path:
+                return JSONResponse(
+                    {"error": "Trellis could not write its project registry"}, status_code=500
+                )
+            job = _new_build(project_id)
+        return JSONResponse(
+            {"id": project_id, "path": path, "registered": True, "sync": job}, status_code=202
+        )
 
     @app.post("/graph/{project_id}/sync")
-    async def graph_sync(project_id: str):
+    async def graph_sync(project_id: str, background: bool = False):
         """Full index rebuild. Heavy — edits are otherwise indexed automatically
         by the server-side file watcher (armed by the bridge on every spawn), so
-        this is only needed after large external changes or when stale."""
+        this is only needed after large external changes or when stale.
+
+        Waits for the build by default. background=true answers 202
+        {"project_id", "started", "sync"} at once ("started" is false when a
+        build was already running); poll GET /projects/{id} for the outcome.
+        """
         try:
+            if background:
+                core.resolve_project_path(project_id)
+                started, job = _start_build(project_id)
+                return JSONResponse(
+                    {"project_id": project_id, "started": started, "sync": job}, status_code=202
+                )
             bridge = core.get_bridge(project_id)
             result = await asyncio.to_thread(bridge.sync_project)
             return JSONResponse(
@@ -70,7 +181,7 @@ def create_api_app(version: str) -> FastAPI:
                 }
             )
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/graph/{project_id}/status")
     async def graph_status(project_id: str):
@@ -79,7 +190,7 @@ def create_api_app(version: str) -> FastAPI:
             bridge = core.get_bridge(project_id)
             return JSONResponse(await asyncio.to_thread(bridge.health_check))
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/graph/{project_id}/tour")
     async def graph_tour(project_id: str, path: str = ""):
@@ -89,7 +200,7 @@ def create_api_app(version: str) -> FastAPI:
             result = await asyncio.to_thread(bridge.tour, path or None)
             return JSONResponse(result)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/graph/{project_id}/health")
     async def graph_health(project_id: str, limit: int = 0):
@@ -101,7 +212,7 @@ def create_api_app(version: str) -> FastAPI:
             )
             return JSONResponse(result)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/graph/{project_id}/impact/{symbol:path}")
     async def graph_impact(project_id: str, symbol: str):
@@ -111,7 +222,7 @@ def create_api_app(version: str) -> FastAPI:
             graph = await asyncio.to_thread(bridge.get_impact_graph, symbol)
             return JSONResponse(graph)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/feature/{project_id}/impact/{symbol:path}")
     async def feature_impact(project_id: str, symbol: str):
@@ -121,7 +232,7 @@ def create_api_app(version: str) -> FastAPI:
             report = await asyncio.to_thread(bridge.get_feature_impact, symbol)
             return JSONResponse(report)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/feature/{project_id}/pointers/{symbol:path}")
     async def feature_pointers(project_id: str, symbol: str):
@@ -131,7 +242,7 @@ def create_api_app(version: str) -> FastAPI:
             pointers = await asyncio.to_thread(bridge.get_development_pointers, symbol)
             return JSONResponse({"pointers": pointers})
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/feature/{project_id}/context/{symbol:path}")
     async def feature_context(project_id: str, symbol: str):
@@ -143,7 +254,7 @@ def create_api_app(version: str) -> FastAPI:
                 return JSONResponse(context)
             return JSONResponse({"error": "No feature context found"}, status_code=404)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/feature/{project_id}/divergence/{symbol:path}")
     async def feature_divergence(project_id: str, symbol: str):
@@ -159,60 +270,67 @@ def create_api_app(version: str) -> FastAPI:
                 }
             )
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/spec/{project_id}")
     async def spec_get(project_id: str):
         """Return the project spec, or a template when none exists yet."""
-        spec = await asyncio.to_thread(core.spec_manager.load_spec, project_id)
-        repo_spec_path = str(Path(core.resolve_project_path(project_id)) / "project.md")
-        if spec is None:
-            template = await asyncio.to_thread(
-                core.spec_manager.create_template, project_id
-            )
+        try:
+            spec = await asyncio.to_thread(core.spec_manager.load_spec, project_id)
+            repo_spec_path = str(Path(core.resolve_project_path(project_id)) / "project.md")
+            if spec is None:
+                template = await asyncio.to_thread(
+                    core.spec_manager.create_template, project_id
+                )
+                return JSONResponse(
+                    {
+                        "project_id": project_id,
+                        "status": "no_spec",
+                        "content": template,
+                        "path": repo_spec_path,
+                    }
+                )
             return JSONResponse(
                 {
                     "project_id": project_id,
-                    "status": "no_spec",
-                    "content": template,
-                    "path": repo_spec_path,
+                    "status": "ok",
+                    "content": spec.content,
+                    "path": spec.source_path,
                 }
             )
-        return JSONResponse(
-            {
-                "project_id": project_id,
-                "status": "ok",
-                "content": spec.content,
-                "path": spec.source_path,
-            }
-        )
+        except Exception as e:
+            return _failure(e)
 
     @app.post("/spec/{project_id}")
     async def spec_save(project_id: str, request: Request):
         """Save the project spec and refresh auto-generated feature notes."""
-        body = await request.json()
-        content = body.get("content", "")
-        path = await asyncio.to_thread(core.spec_manager.save_spec, project_id, content)
-
-        # Refresh the auto-generated feature notes so the doc graph follows
-        # the spec the agent just wrote.
         try:
-            from src.trellis.spec_note_sync import sync_feature_notes
+            core.check_project_id(project_id)
+            body = await request.json()
+            content = body.get("content", "")
+            path = await asyncio.to_thread(core.spec_manager.save_spec, project_id, content)
 
-            notes_sync = await asyncio.to_thread(
-                sync_feature_notes, core.resolve_project_path(project_id)
+            # Refresh the auto-generated feature notes so the doc graph follows
+            # the spec the agent just wrote.
+            try:
+                from src.trellis.spec_note_sync import sync_feature_notes
+
+                notes_sync = await asyncio.to_thread(
+                    sync_feature_notes, core.resolve_project_path(project_id)
+                )
+            except Exception:
+                notes_sync = None
+
+            return JSONResponse(
+                {
+                    "project_id": project_id,
+                    "status": "ok",
+                    "path": str(path),
+                    "feature_notes": notes_sync,
+                }
             )
-        except Exception:
-            notes_sync = None
-
-        return JSONResponse(
-            {
-                "project_id": project_id,
-                "status": "ok",
-                "path": str(path),
-                "feature_notes": notes_sync,
-            }
-        )
+        except Exception as e:
+            return _failure(e)
 
     @app.get("/spec/{project_id}/alignment")
     async def spec_alignment(project_id: str):
@@ -285,7 +403,7 @@ def create_api_app(version: str) -> FastAPI:
                 }
             )
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/knowledge-graph/{project_id}")
     async def knowledge_graph_get(project_id: str):
@@ -298,7 +416,7 @@ def create_api_app(version: str) -> FastAPI:
             data = await asyncio.to_thread(graph.build_graph, include_code=True)
             return JSONResponse(data)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/note/{project_id}/{note_id}")
     async def note_get(project_id: str, note_id: str):
@@ -327,7 +445,7 @@ def create_api_app(version: str) -> FastAPI:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.post("/note/{project_id}/{note_id}")
     async def note_save(project_id: str, note_id: str, request: Request):
@@ -351,7 +469,7 @@ def create_api_app(version: str) -> FastAPI:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.delete("/note/{project_id}/{note_id}")
     async def note_delete(project_id: str, note_id: str):
@@ -372,7 +490,7 @@ def create_api_app(version: str) -> FastAPI:
         except ValueError as e:
             return JSONResponse({"error": str(e)}, status_code=400)
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/notes/{project_id}")
     async def notes_list(project_id: str):
@@ -393,7 +511,7 @@ def create_api_app(version: str) -> FastAPI:
             ]
             return JSONResponse({"notes": notes, "count": len(notes)})
         except Exception as e:
-            return JSONResponse({"error": str(e)}, status_code=500)
+            return _failure(e)
 
     @app.get("/projects")
     async def list_projects():
@@ -435,11 +553,14 @@ def create_api_app(version: str) -> FastAPI:
         registered = await asyncio.to_thread(list_registered_projects)
         if project_id not in registered:
             return JSONResponse(
-                {"error": f"Unknown project '{project_id}'"}, status_code=404
+                {"error": f"Unknown project '{project_id}'", "code": "unknown_project"},
+                status_code=404,
             )
         summary = await asyncio.to_thread(core.project_sync_summary, project_id)
         if "error" in summary:
-            return JSONResponse({"error": summary["error"]}, status_code=404)
+            return JSONResponse(
+                {"error": summary["error"], "code": "unknown_project"}, status_code=404
+            )
 
         # Module count comes from the bridge's project map; only when the
         # index exists, and lazily (no subprocess at app-construction time).
@@ -544,4 +665,5 @@ def create_api_app(version: str) -> FastAPI:
 
         mount_ui_routes(app, version)
 
+    core.load_plugins(app)
     return app

@@ -56,22 +56,34 @@ class ProjectSpec:
         return self._extract_section("Design Decisions", "Future Directions")
 
     def _extract_section(self, start_heading: str, end_heading: str) -> str:
-        """Extract text between two markdown headings."""
+        """Extract text between two markdown headings.
+
+        Without the end heading, the section ends at the next heading of the
+        same or a higher level (outside code fences).
+        """
         lines = self.content.splitlines()
         start_idx = None
         end_idx = None
+        next_idx = None
+        in_fence = False
 
         for i, line in enumerate(lines):
-            if line.strip().startswith(f"## {start_heading}"):
+            text = line.strip()
+            if text.startswith("```"):
+                in_fence = not in_fence
+            if text.startswith(f"## {start_heading}"):
                 start_idx = i + 1
-            elif start_idx is not None and line.strip().startswith(f"## {end_heading}"):
+                next_idx = None
+            elif start_idx is not None and text.startswith(f"## {end_heading}"):
                 end_idx = i
                 break
+            elif next_idx is None and not in_fence and text.startswith(("# ", "## ")):
+                next_idx = i
 
         if start_idx is None:
             return ""
         if end_idx is None:
-            end_idx = len(lines)
+            end_idx = len(lines) if next_idx is None else next_idx
 
         return "\n".join(lines[start_idx:end_idx]).strip()
 
@@ -108,8 +120,9 @@ class SpecManager:
         self._project_resolver = project_resolver
 
     def _safe_name(self, name: str) -> str:
-        """Sanitize project name for filesystem."""
-        return "".join(c if c.isalnum() or c in "._-" else "_" for c in name).strip("_")
+        """Sanitize project name for filesystem ("" when nothing usable is left)."""
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in name).strip("_")
+        return safe if safe.strip(".") else ""  # "." and ".." would leave the data dir
 
     def _project_dir(self, project_id: str, create: bool = False) -> Path:
         """Project data directory (created only when writing)."""

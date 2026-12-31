@@ -11,7 +11,16 @@ __pycache__
 dist
 build
 .mypy_cache
-# Slim the build context — none of these are needed at runtime
+**/__pycache__
+# The Dockerfile copies third_party/code-graph-mcp/ whole and builds the engine
+# itself; never send (or reuse) this machine's multi-GB cargo output.
+third_party/code-graph-mcp/target
+# Slim the build context — the Dockerfile copies none of these
+bin
+scripts
+.code-graph
+tui-image-editor
+tui-image-editor-fixture
 out
 eval
 docs

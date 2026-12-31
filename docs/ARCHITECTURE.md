@@ -85,7 +85,7 @@ Python wrapper around code-graph-mcp with:
 **File**: `src/trellis/knowledge_graph.py`
 
 Linkable docs note system:
-- Markdown notes in `.trellis/notes/`
+- Markdown notes in `~/.trellis/projects/<repo name>/.trellis/notes/`
 - Wiki links `[[Note]]`
 - Code mentions `@Function`
 - Bidirectional backlinks
@@ -119,15 +119,20 @@ python server.py sync <repo> [--project-id <id>] [--incremental]
 - **`src/trellis/ui.py`** — visualizer routes (`/`, `/vendor/*`), mounted into the API app by default so **every mode serves the UI** — no separate deployment (`TRELLIS_UI=off` for headless API processes). `trellis ui` additionally auto-opens the browser; `?api=<url>` still points a UI at a remote API.
 
 **MCP Tools**:
-- Code graph: sync, search, get_function, analyze_impact, trace_path, detect_hotspots
+- Code graph: sync_status (sync is opt-in via `TRELLIS_ENABLE_MCP_SYNC=1`), search, get_function, analyze_impact, trace_path, detect_hotspots
 - Doc graph: create_note, get_note, search_notes, delete_note, knowledge_graph
 - Analysis: get_boundary_map; analyze_diff (opt-in via `TRELLIS_ENABLE_DIFF_ANALYSIS=1`)
 
 **Response guards** (agent context protection):
-- Compact JSON with a hard size budget (`TRELLIS_MAX_RESPONSE_CHARS`, default 50000)
+- Compact JSON within a size budget (`TRELLIS_MAX_RESPONSE_CHARS`, default 50000). An oversized
+  response is shortened, not refused: the longest lists lose entries from the tail, and `_trimmed`
+  lists what was cut. `response_too_large` is returned only when trimming cannot make it fit
 - `trellis_get_graph` switches to a simplified view above `max_nodes` (default 200)
 - `trellis_knowledge_graph` excludes code nodes unless `include_code=True`
-- Long fields truncated: `code_content` (4000 chars), note content (2000 chars)
+- `trellis_get_function` reads source from the file (the index keeps only the first ~4 KB of a
+  definition) and pages it: 4000 chars per call, cut on a line boundary, `more` gives the next
+  `from_line`. Note content in `trellis_feature_info` is cut at 2000 chars with a pointer to
+  `trellis_get_note`
 - `trellis_analyze_diff` (when enabled) caps: `TRELLIS_MAX_DIFF_CHARS` (200k),
   `TRELLIS_MAX_DIFF_FILES` (50), `TRELLIS_MAX_DIFF_FUNCTIONS` (25)
 
@@ -291,7 +296,7 @@ results = bridge.search("authenticate user")
 
 - **Network Isolation**: code-graph-mcp runs as local subprocess
 - **No Auth Required**: Local development only (`TRELLIS_ALLOW_NO_AUTH`)
-- **Data Isolation**: Project data in `~/.trellis/projects/{id}/.code-graph/` and `.trellis/`
+- **Data Isolation**: Each index in its own repository (`<repo>/.code-graph/`); notes, registry and sync status in `~/.trellis/projects/{id}/`
 - **Build from Source**: Auditable, pinned versions
 - **Security Scan**: `python scripts/security_scan.py`
 
@@ -335,11 +340,6 @@ trellis/
 │   ├── python_call_indexer.py   # Python call extraction
 │   └── feature_impact.py        # Feature context
 ├── tests/
-├── .trellis-data/               # Trellis project storage (created at runtime)
-│   └── projects/
-│       └── {project-id}/
-│           ├── .code-graph/     # Code graph databases
-│           └── notes/           # Knowledge notes
 ├── third_party/
 │   └── code-graph-mcp/          # Git submodule
 ├── visualizer.html              # Web UI
@@ -363,13 +363,7 @@ python scripts/build_bridge.py
 
 ### Updating Submodule
 
-```bash
-cd third_party/code-graph-mcp
-git fetch origin
-git checkout v0.17.4
-python scripts/security_scan.py
-python scripts/build_bridge.py
-```
+See [PINNED_DEPENDENCIES.md](../PINNED_DEPENDENCIES.md#updating-code-graph-mcp).
 
 ### Running Tests
 

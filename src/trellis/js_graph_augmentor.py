@@ -4,10 +4,10 @@ import os
 import posixpath
 import sqlite3
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 from .graph_queries import confident_filter
-from .js_pattern_indexer import JsPatternIndexer
+from .js_pattern_indexer import CommandRegistration, JsPatternIndexer
 from .utils import has_column, is_test_path
 
 
@@ -30,6 +30,11 @@ def _specifier_matches(spec: str, caller_path: str, target_path: str) -> bool:
     )
 
 
+def _is_package(spec: str) -> bool:
+    """Does import specifier `spec` look like an external package, not a project file?"""
+    return not spec.startswith((".", "/", "@/", "~", "#"))
+
+
 def _normalize_path(path: str) -> str:
     """Return a POSIX-style relative path regardless of host OS."""
     return path.replace(os.sep, "/")
@@ -37,6 +42,39 @@ def _normalize_path(path: str) -> str:
 
 # Marks edges this augmentor owns, so each run can replace its previous ones.
 OWNED_META = '{"trellis":"js"}'
+
+# Files whose classes JS code can instantiate.
+_JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte")
+
+# Runtime constructors: `new Map()` means a project class only when the file
+# declares or imports that name.
+_JS_GLOBALS = frozenset(
+    """
+    AggregateError Array ArrayBuffer BigInt64Array BigUint64Array Boolean DataView Date Error
+    EvalError FinalizationRegistry Float32Array Float64Array Function Int8Array Int16Array
+    Int32Array Map Number Object Promise Proxy RangeError ReferenceError RegExp Set
+    SharedArrayBuffer String SyntaxError TypeError URIError Uint8Array Uint8ClampedArray
+    Uint16Array Uint32Array WeakMap WeakRef WeakSet
+    AbortController Audio AudioContext Blob BroadcastChannel Buffer CustomEvent DOMException
+    DOMParser DOMRect Event EventSource EventTarget File FileReader FormData Headers Image
+    ImageData IntersectionObserver KeyboardEvent MediaRecorder MediaStream MessageChannel
+    MouseEvent MutationObserver Notification OffscreenCanvas Option Path2D PerformanceObserver
+    PointerEvent ReadableStream Request ResizeObserver Response SharedWorker TextDecoder
+    TextEncoder TransformStream URL URLSearchParams WebSocket Worker WritableStream
+    XMLHttpRequest XMLSerializer
+    """.split()
+)
+
+
+class _Symbol(NamedTuple):
+    """A function, method or class node of the index."""
+
+    node_id: int
+    name: str
+    qualified_name: str
+    path: str
+    start: int
+    end: int
 
 
 class JSGraphAugmentor:
@@ -48,7 +86,11 @@ class JSGraphAugmentor:
         self.indexer = JsPatternIndexer(str(self.project_path))
 
     def augment(self) -> Dict[str, int]:
-        """Run pattern indexing and insert synthetic edges."""
+        """Run pattern indexing and insert synthetic edges.
+
+        Returns the number of edges added per kind (repeated call sites and
+        edges code-graph already has are not counted), plus "legacy_removed".
+        """
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         try:
             # Scan only the .js files code-graph indexed: walking the repo
@@ -62,40 +104,15 @@ class JSGraphAugmentor:
             conn.execute("DELETE FROM edges WHERE metadata = ?", (OWNED_META,))
             legacy_removed = self._remove_legacy_edges(conn)
             self._confident = confident_filter(conn, alias="")
-            file_ids = self._load_file_ids(conn)
-            functions = self._load_functions(conn)
-            self._functions_by_path: Dict[str, List[Tuple]] = {}
-            for fn in functions:
-                self._functions_by_path.setdefault(fn[0], []).append(fn)
-            modules = self._load_modules(conn)
-            classes = self._load_classes(conn)
-            self._imports = self._load_imports(conn)
+            self._load_lookups(conn)
 
             inserted = {
-                "command_calls": 0,
-                "instantiation_uses": 0,
-                "component_uses": 0,
-                "property_calls": 0,
-                "this_method_calls": 0,
+                "command_calls": self._add_command_call_edges(conn),
+                "instantiation_uses": self._add_instantiation_edges(conn),
+                "component_uses": self._add_component_edges(conn),
+                "property_calls": self._add_method_call_edges(conn, "property_call"),
+                "this_method_calls": self._add_method_call_edges(conn, "this_method_call"),
             }
-
-            inserted["command_calls"] = self._add_command_call_edges(
-                conn, file_ids, functions, modules
-            )
-            inserted["instantiation_uses"] = self._add_instantiation_edges(
-                conn, file_ids, functions, modules, classes
-            )
-            inserted["component_uses"] = self._add_component_edges(
-                conn, file_ids, functions, modules, classes
-            )
-            class_paths = {node_id: path for node_id, _name, path in classes}
-            inserted["property_calls"] = self._add_property_call_edges(
-                conn, file_ids, functions, modules, classes, class_paths
-            )
-            inserted["this_method_calls"] = self._add_this_method_call_edges(
-                conn, file_ids, functions, modules, classes, class_paths
-            )
-
             inserted["legacy_removed"] = legacy_removed
             return inserted
         finally:
@@ -132,121 +149,169 @@ class JSGraphAugmentor:
         )
         return cur.rowcount
 
-    def _load_modules(
-        self, conn: sqlite3.Connection
-    ) -> List[Tuple[int, str, int, int]]:
-        """Return (node_id, path, start_line, end_line) for module nodes."""
+    def _load_lookups(self, conn: sqlite3.Connection) -> None:
+        """Read the index's symbols once into the dicts the edge passes use."""
+        self._functions_by_path: Dict[str, List[_Symbol]] = {}
+        self._functions_named: Dict[Tuple[str, str], List[_Symbol]] = {}
+        for fn in self._load_symbols(conn, "'function', 'method'"):
+            self._functions_by_path.setdefault(fn.path, []).append(fn)
+            self._functions_named.setdefault((fn.path, fn.name), []).append(fn)
+        self._line_owners: Dict[str, Dict[int, int]] = {}
+        self._modules_by_path: Dict[str, _Symbol] = {}
+        for module in self._load_symbols(conn, "'module'"):
+            self._modules_by_path.setdefault(module.path, module)
+        self._classes_by_id: Dict[int, _Symbol] = {}
+        self._classes_by_name: Dict[str, List[_Symbol]] = {}
+        self._classes_by_path: Dict[str, List[_Symbol]] = {}
+        for cls in self._load_symbols(conn, "'class'"):
+            # .d.ts files only declare classes implemented elsewhere.
+            if cls.path.endswith(_JS_EXTENSIONS) and not cls.path.endswith(".d.ts"):
+                self._classes_by_id[cls.node_id] = cls
+                self._classes_by_name.setdefault(cls.name, []).append(cls)
+                self._classes_by_path.setdefault(cls.path, []).append(cls)
+        self._default_classes: Dict[Tuple[str, str], Optional[_Symbol]] = {}
+        self._imports = self._load_imports(conn)
+        self._bases = self._load_same_file_bases(conn)
+        # Files defining getComponent(): what a component key means is what they import.
+        self._registry_paths = [
+            path for path, name in self._functions_named if name == "getComponent"
+        ]
+
+    @staticmethod
+    def _load_symbols(conn: sqlite3.Connection, types: str) -> List[_Symbol]:
+        """All nodes of the given (SQL-quoted) types."""
         return [
-            (row[0], _normalize_path(row[1]), row[2], row[3])
+            _Symbol(row[0], row[1], row[2] or "", _normalize_path(row[3]), row[4], row[5])
             for row in conn.execute(
-                """
-                SELECT n.id, f.path, n.start_line, n.end_line
+                f"""
+                SELECT n.id, n.name, n.qualified_name, f.path, n.start_line, n.end_line
                 FROM nodes n
                 JOIN files f ON f.id = n.file_id
-                WHERE n.type = 'module'
+                WHERE n.type IN ({types})
+                ORDER BY n.id
                 """
             )
         ]
 
-    def _load_file_ids(self, conn: sqlite3.Connection) -> Dict[str, int]:
-        return {
-            _normalize_path(row[1]): row[0]
-            for row in conn.execute("SELECT id, path FROM files")
-        }
+    @staticmethod
+    def _load_same_file_bases(conn: sqlite3.Connection) -> Dict[int, List[int]]:
+        """Class id -> ids of the classes it extends within its own file."""
+        bases: Dict[int, List[int]] = {}
+        for class_id, base_id in conn.execute(
+            """
+            SELECT e.source_id, e.target_id
+            FROM edges e
+            JOIN nodes s ON e.source_id = s.id JOIN nodes t ON e.target_id = t.id
+            WHERE e.relation = 'inherits' AND s.file_id = t.file_id
+            """
+        ):
+            bases.setdefault(class_id, []).append(base_id)
+        return bases
 
-    def _load_functions(
-        self, conn: sqlite3.Connection
-    ) -> List[Tuple[int, str, str, int, int]]:
-        """Return (path, node_id, name, start_line, end_line) for function-like nodes."""
-        return [
-            (_normalize_path(row[0]), row[1], row[2], row[3], row[4])
-            for row in conn.execute(
-                """
-                SELECT f.path, n.id, n.name, n.start_line, n.end_line
-                FROM nodes n
-                JOIN files f ON f.id = n.file_id
-                WHERE n.type IN ('function', 'method')
-                """
-            )
-        ]
-
-    def _load_classes(self, conn: sqlite3.Connection) -> List[Tuple[int, str, str]]:
-        """Return (node_id, name, path) for class nodes."""
-        return [
-            (row[0], row[1], _normalize_path(row[2]))
-            for row in conn.execute(
-                """
-                SELECT n.id, n.name, f.path
-                FROM nodes n
-                JOIN files f ON f.id = n.file_id
-                WHERE n.type = 'class'
-                """
-            )
-        ]
-
-    def _enclosing_function(
-        self,
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-        rel_path: str,
-        line: int,
-    ) -> Optional[int]:
+    def _enclosing_function(self, rel_path: str, line: int) -> Optional[int]:
         """Find the innermost function/method (or module fallback) containing the line."""
-        matches = [
-            (node_id, start, end)
-            for (_path, node_id, _name, start, end) in self._functions_by_path.get(rel_path, ())
-            if start <= line <= end
-        ]
-        if matches:
-            matches.sort(key=lambda x: x[2] - x[1])
-            return matches[0][0]
+        owners = self._line_owners.get(rel_path)
+        if owners is None:
+            owners = self._line_owners[rel_path] = {}
+            fns = sorted(self._functions_by_path.get(rel_path, ()), key=lambda fn: fn.end - fn.start)
+            for fn in reversed(fns):  # longest first, so inner functions overwrite
+                owners.update(dict.fromkeys(range(fn.start, fn.end + 1), fn.node_id))
+        if line in owners:
+            return owners[line]
         # Fallback to module node for top-level call sites
-        for node_id, path, start, end in modules:
-            if path == rel_path and start <= line <= end:
-                return node_id
+        module = self._modules_by_path.get(rel_path)
+        if module and module.start <= line <= module.end:
+            return module.node_id
         return None
 
-    def _class_node_id(
-        self,
-        classes: List[Tuple[int, str, str]],
-        class_name: str,
-        caller_path: Optional[str] = None,
-    ) -> Optional[int]:
-        """Pick the class node a name refers to from `caller_path` (case-insensitive).
+    def _class_node(
+        self, class_name: str, caller_path: str, derived: bool = False
+    ) -> Optional[_Symbol]:
+        """The project class `class_name` refers to in `caller_path`, or None.
 
-        In order: a class in the caller's own file, the file the caller's
-        `import` of that name points to, a class in any file the caller
-        imports, then the one nearest the caller in the directory tree,
-        preferring non-test code.
+        Names match exactly, case included. In order:
+        1. a class declared in the caller's own file;
+        2. the class in the file the caller's import/require of the name points
+           to (`import X` may rename a file's only class; `{ Y as X }` means Y);
+        3. the only such class in the files the caller imports (barrels, aliases);
+        4. the only such class in the project (test classes count only for
+           test callers).
+        A runtime global (Map, Date, ...) stops after 1 unless the caller
+        imports the name, and a name imported from an external package stops
+        after 3. Several equally good candidates mean no link. `derived`
+        marks a name computed from a component key, not written in the code,
+        so it can't be a runtime global.
         """
-        matches = [c for c in classes if c[1].lower() == class_name.lower()]
-        if not matches:
+        for cls in self._classes_by_path.get(caller_path, ()):
+            if cls.name == class_name:
+                return cls
+        spec, exported = self.indexer.imports.get(caller_path, {}).get(class_name, ("", ""))
+        if exported not in ("", "default"):
+            class_name = exported
+        matches = self._classes_by_name.get(class_name, [])
+        if spec:
+            for cls in matches:
+                if _specifier_matches(spec, caller_path, cls.path):
+                    return cls
+            if exported == "default" and not _is_package(spec):
+                only = self._only_class_in(spec, caller_path)
+                if only:
+                    return only
+        elif class_name in _JS_GLOBALS and not derived:
             return None
-        if caller_path:
-            for node_id, _name, path in matches:
-                if path == caller_path:
-                    return node_id
-            spec = self.indexer.imports.get(caller_path, {}).get(class_name)
-            if spec:
-                for node_id, _name, path in matches:
-                    if _specifier_matches(spec, caller_path, path):
-                        return node_id
-            imported = self._imports.get(caller_path, set())
-            for node_id, _name, path in matches:
-                if path in imported:
-                    return node_id
-        caller_dir = (caller_path or "").split("/")[:-1]
+        imported_paths = self._imports.get(caller_path, set())
+        imported = [cls for cls in matches if cls.path in imported_paths]
+        if imported:
+            return imported[0] if len(imported) == 1 else None
+        if spec and _is_package(spec):
+            return None
+        if not is_test_path(caller_path):
+            matches = [cls for cls in matches if not is_test_path(cls.path)]
+        return matches[0] if len(matches) == 1 else None
 
-        def shared(path: str) -> int:
-            count = 0
-            for a, b in zip(caller_dir, path.split("/")[:-1]):
-                if a != b:
-                    break
-                count += 1
-            return count
+    def _only_class_in(self, spec: str, caller_path: str) -> Optional[_Symbol]:
+        """The class of the file `spec` names, when it declares exactly one."""
+        key = (spec, caller_path.rpartition("/")[0] if spec.startswith(".") else "")
+        if key not in self._default_classes:
+            files = [
+                classes
+                for path, classes in self._classes_by_path.items()
+                if _specifier_matches(spec, caller_path, path)
+            ]
+            only = files[0] if len(files) == 1 else []
+            self._default_classes[key] = only[0] if len(only) == 1 else None
+        return self._default_classes[key]
 
-        best = min(matches, key=lambda c: (is_test_path(c[2]), -shared(c[2]), c[2]))
-        return best[0]
+    def _component_class(self, class_name: str, caller_path: str) -> Optional[_Symbol]:
+        """The class getComponent() returns, resolved where getComponent is defined.
+
+        Falls back to resolving the name from the calling file.
+        """
+        for path in self._registry_paths:
+            if class_name in self.indexer.imports.get(path, {}):
+                cls = self._class_node(class_name, path, derived=True)
+                if cls:
+                    return cls
+        return self._class_node(class_name, caller_path, derived=True)
+
+    def _method_id(self, cls: _Symbol, method_name: str) -> Optional[int]:
+        """Node of `cls`'s own method, else one inherited from a base in the same file."""
+        queue, seen = [cls], {cls.node_id}
+        while queue:
+            current = queue.pop(0)
+            owners = ("", current.name, current.qualified_name)
+            for fn in self._functions_named.get((current.path, method_name), ()):
+                if (
+                    current.start <= fn.start
+                    and fn.end <= current.end
+                    and fn.qualified_name.rpartition(".")[0] in owners
+                ):
+                    return fn.node_id
+            for base_id in self._bases.get(current.node_id, ()):
+                if base_id in self._classes_by_id and base_id not in seen:
+                    seen.add(base_id)
+                    queue.append(self._classes_by_id[base_id])
+        return None
 
     def _load_imports(self, conn: sqlite3.Connection) -> Dict[str, set]:
         """Caller file -> files it imports (from code-graph's import edges)."""
@@ -267,10 +332,10 @@ class JSGraphAugmentor:
     def _insert_edge(
         self, conn: sqlite3.Connection, source_id: int, target_id: int, relation: str
     ) -> bool:
-        """Ensure an edge exists; True when present afterwards.
+        """Ensure an edge exists; True when this call added it.
 
         The code-graph indexer (>=0.156.0) extracts some dynamic-dispatch
-        calls natively, so the edge may already exist — that still counts.
+        calls natively, so the edge may already exist.
         New edges are stamped OWNED_META so the next run can replace them.
         """
         try:
@@ -282,7 +347,7 @@ class JSGraphAugmentor:
                 (source_id, target_id, relation),
             ).fetchone()
             if exists:
-                return True
+                return False
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO edges (source_id, target_id, relation, metadata)
@@ -294,13 +359,7 @@ class JSGraphAugmentor:
         except sqlite3.IntegrityError:
             return False
 
-    def _add_command_call_edges(
-        self,
-        conn: sqlite3.Connection,
-        file_ids: Dict[str, int],
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-    ) -> int:
+    def _add_command_call_edges(self, conn: sqlite3.Connection) -> int:
         """Insert calls edges from ImageEditor API methods to command execute methods."""
         count = 0
         for edge in self.indexer.edges:
@@ -310,12 +369,8 @@ class JSGraphAugmentor:
             if registration is None:
                 continue
 
-            caller_id = self._enclosing_function(
-                functions, modules, edge.file_path, edge.line
-            )
-            execute_id = self._command_method_node(
-                functions, registration.file_path, "execute"
-            )
+            caller_id = self._enclosing_function(edge.file_path, edge.line)
+            execute_id = self._command_method_node(registration, "execute")
             if caller_id and execute_id:
                 if self._insert_edge(conn, caller_id, execute_id, "calls"):
                     count += 1
@@ -323,134 +378,58 @@ class JSGraphAugmentor:
         return count
 
     def _command_method_node(
-        self,
-        functions: List[Tuple[int, str, str, int, int]],
-        rel_path: str,
-        method_name: str,
+        self, registration: CommandRegistration, method_name: str
     ) -> Optional[int]:
-        for _path, node_id, name, _start, _end in self._functions_by_path.get(rel_path, ()):
-            if name == method_name:
-                return node_id
-        return None
+        """The method inside the registered command object, else the file's only one."""
+        named = self._functions_named.get((registration.file_path, method_name), [])
+        for fn in named:
+            if registration.start_line <= fn.start and fn.end <= registration.end_line:
+                return fn.node_id
+        return named[0].node_id if len(named) == 1 else None
 
-    def _add_instantiation_edges(
-        self,
-        conn: sqlite3.Connection,
-        file_ids: Dict[str, int],
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-        classes: List[Tuple[int, str, str]],
-    ) -> int:
+    def _add_instantiation_edges(self, conn: sqlite3.Connection) -> int:
         """Insert calls edges from instantiating functions to classes/constructors."""
         count = 0
         for edge in self.indexer.edges:
             if edge.relation != "instantiates":
                 continue
-            caller_id = self._enclosing_function(
-                functions, modules, edge.file_path, edge.line
-            )
-            if caller_id is None:
+            caller_id = self._enclosing_function(edge.file_path, edge.line)
+            cls = self._class_node(edge.target_name, edge.file_path)
+            if caller_id is None or cls is None:
                 continue
 
-            class_id = self._class_node_id(classes, edge.target_name, edge.file_path)
-            if class_id and self._insert_edge(conn, caller_id, class_id, "calls"):
-                count += 1
-
-            # Edge to the constructor method in the same file as the class
-            class_path = next(
-                (path for node_id, _name, path in classes if node_id == class_id), None
-            )
-            if class_path:
-                ctor_id = self._command_method_node(
-                    functions, class_path, "constructor"
-                )
-                if ctor_id and self._insert_edge(conn, caller_id, ctor_id, "calls"):
+            for target_id in (cls.node_id, self._method_id(cls, "constructor")):
+                if target_id and self._insert_edge(conn, caller_id, target_id, "calls"):
                     count += 1
-
         conn.commit()
         return count
 
-    def _add_component_edges(
-        self,
-        conn: sqlite3.Connection,
-        file_ids: Dict[str, int],
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-        classes: List[Tuple[int, str, str]],
-    ) -> int:
+    def _add_component_edges(self, conn: sqlite3.Connection) -> int:
         """Insert calls edges from getComponent call sites to component classes."""
         count = 0
         for mapping in self.indexer.component_calls:
-            class_id = self._class_node_id(classes, mapping.class_name, mapping.file_path)
-            caller_id = self._enclosing_function(
-                functions, modules, mapping.file_path, mapping.line
-            )
-            if caller_id and class_id:
-                if self._insert_edge(conn, caller_id, class_id, "calls"):
+            cls = self._component_class(mapping.class_name, mapping.file_path)
+            caller_id = self._enclosing_function(mapping.file_path, mapping.line)
+            if caller_id and cls:
+                if self._insert_edge(conn, caller_id, cls.node_id, "calls"):
                     count += 1
         conn.commit()
         return count
 
-    def _add_property_call_edges(
-        self,
-        conn: sqlite3.Connection,
-        file_ids: Dict[str, int],
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-        classes: List[Tuple[int, str, str]],
-        class_paths: Dict[int, str],
-    ) -> int:
-        """Insert calls edges for this._prop.method() typed property calls."""
-        count = 0
-        for edge in self.indexer.edges:
-            if edge.relation != "property_call":
-                continue
-            if "." not in edge.target_name:
-                continue
-            class_name, method_name = edge.target_name.split(".", 1)
-            class_id = self._class_node_id(classes, class_name, edge.file_path)
-            if class_id is None:
-                continue
-            class_path = class_paths.get(class_id)
-            method_id = self._command_method_node(
-                functions, class_path or "", method_name
-            )
-            caller_id = self._enclosing_function(
-                functions, modules, edge.file_path, edge.line
-            )
-            if caller_id and method_id:
-                if self._insert_edge(conn, caller_id, method_id, "calls"):
-                    count += 1
-        conn.commit()
-        return count
+    def _add_method_call_edges(self, conn: sqlite3.Connection, relation: str) -> int:
+        """Insert calls edges for the indexer's "Class.method" call sites.
 
-    def _add_this_method_call_edges(
-        self,
-        conn: sqlite3.Connection,
-        file_ids: Dict[str, int],
-        functions: List[Tuple[int, str, str, int, int]],
-        modules: List[Tuple[int, str, int, int]],
-        classes: List[Tuple[int, str, str]],
-        class_paths: Dict[int, str],
-    ) -> int:
-        """Insert calls edges for this._methodName() calls within the same class."""
+        `relation` is 'property_call' (this._prop.method() on a typed
+        property) or 'this_method_call' (this._method() in the same class).
+        """
         count = 0
         for edge in self.indexer.edges:
-            if edge.relation != "this_method_call":
-                continue
-            if "." not in edge.target_name:
+            if edge.relation != relation or "." not in edge.target_name:
                 continue
             class_name, method_name = edge.target_name.split(".", 1)
-            class_id = self._class_node_id(classes, class_name, edge.file_path)
-            if class_id is None:
-                continue
-            class_path = class_paths.get(class_id)
-            method_id = self._command_method_node(
-                functions, class_path or "", method_name
-            )
-            caller_id = self._enclosing_function(
-                functions, modules, edge.file_path, edge.line
-            )
+            cls = self._class_node(class_name, edge.file_path)
+            method_id = self._method_id(cls, method_name) if cls else None
+            caller_id = self._enclosing_function(edge.file_path, edge.line)
             if caller_id and method_id:
                 if self._insert_edge(conn, caller_id, method_id, "calls"):
                     count += 1

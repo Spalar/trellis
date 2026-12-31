@@ -1664,16 +1664,16 @@ function loadDemoCodeGraph() {
       { id: 'mod:<root>', type: 'module', label: '<root>', name: '<root>' },
       { id: 'mod:scripts', type: 'module', label: 'scripts', name: 'scripts' },
       { id: 'mod:tests', type: 'module', label: 'tests', name: 'tests' },
-      { id: 'func:CodeGraphBridge', type: 'class', label: 'CodeGraphBridge', name: 'CodeGraphBridge', file_path: 'src/trellis/bridge.py', line: 19 },
-      { id: 'func:analyze_impact', type: 'function', label: 'analyze_impact', name: 'analyze_impact', file_path: 'src/trellis/bridge.py', line: 191 },
-      { id: 'func:get_ast_node', type: 'function', label: 'get_ast_node', name: 'get_ast_node', file_path: 'src/trellis/bridge.py', line: 224 },
-      { id: 'func:validate_auth', type: 'function', label: 'validate_auth', name: 'validate_auth', file_path: 'auth.py', line: 13 },
+      { id: 'func:src/trellis/bridge.py:CodeGraphBridge', type: 'class', label: 'CodeGraphBridge', name: 'CodeGraphBridge', file_path: 'src/trellis/bridge.py', line: 19 },
+      { id: 'func:src/trellis/bridge.py:analyze_impact', type: 'function', label: 'analyze_impact', name: 'analyze_impact', file_path: 'src/trellis/bridge.py', line: 191 },
+      { id: 'func:src/trellis/bridge.py:get_ast_node', type: 'function', label: 'get_ast_node', name: 'get_ast_node', file_path: 'src/trellis/bridge.py', line: 224 },
+      { id: 'func:auth.py:validate_auth', type: 'function', label: 'validate_auth', name: 'validate_auth', file_path: 'auth.py', line: 13 },
     ],
     edges: [
-      { source: 'func:CodeGraphBridge', target: 'mod:src/trellis', type: 'belongs_to' },
-      { source: 'func:analyze_impact', target: 'func:CodeGraphBridge', type: 'calls' },
-      { source: 'func:get_ast_node', target: 'func:CodeGraphBridge', type: 'calls' },
-      { source: 'func:validate_auth', target: 'mod:<root>', type: 'belongs_to' },
+      { source: 'func:src/trellis/bridge.py:CodeGraphBridge', target: 'mod:src/trellis', type: 'belongs_to' },
+      { source: 'func:src/trellis/bridge.py:analyze_impact', target: 'func:src/trellis/bridge.py:CodeGraphBridge', type: 'calls' },
+      { source: 'func:src/trellis/bridge.py:get_ast_node', target: 'func:src/trellis/bridge.py:CodeGraphBridge', type: 'calls' },
+      { source: 'func:auth.py:validate_auth', target: 'mod:<root>', type: 'belongs_to' },
     ]
   };
   renderGraph();
@@ -1690,7 +1690,7 @@ function loadDemoDocGraph() {
     ],
     edges: [
       { source: 'note:feature-auth', target: 'note:README', type: 'links_to' },
-      { source: 'note:feature-auth', target: 'func:validate_auth', type: 'mentions' },
+      { source: 'note:feature-auth', target: 'func:auth.py:validate_auth', type: 'mentions' },
     ]
   };
   renderGraph();
@@ -2342,6 +2342,12 @@ function onNodeClick(d) {
   selectNodeById(d.id);
 }
 
+// Server node id of a function; same format as code_node_id() in knowledge_graph.py
+function codeNodeId(func) {
+  const name = func.qualified_name || func.name;
+  return func.file_path ? `func:${func.file_path}:${name}` : `func:${name}`;
+}
+
 function selectNodeById(nodeId) {
   const node = graphData.nodes.find(n => n.id === nodeId);
   if (!node) return;
@@ -2567,8 +2573,8 @@ function updatePreview() {
     return `<span class="wiki-link" onclick="openLinkedNote('${safeAttr}')">${escapeHtml(name)}</span>`;
   });
   
-  // Highlight mentions
-  html = html.replace(/@([a-zA-Z_][a-zA-Z0-9_\.]*)\b/g, '<span class="mention" onclick="openMention(\'$1\')">@$1</span>');
+  // Highlight mentions: @name, @Class.method or @path/file.py:name
+  html = html.replace(/@((?:[a-zA-Z0-9_.\/-]+\.[a-zA-Z0-9]+:)?[a-zA-Z_][a-zA-Z0-9_\.]*)\b/g, '<span class="mention" onclick="openMention(\'$1\')">@$1</span>');
   
   // Highlight tags
   html = html.replace(/#([a-zA-Z_][a-zA-Z0-9_]*)/g, '<span class="tag">#$1</span>');
@@ -2591,7 +2597,7 @@ function clearEditor() {
 function editNode() {
   if (!currentNode) return;
   
-  if (currentView === 'code') {
+  if (currentView === 'code' || !currentNode.id.startsWith('note:')) {
     // For code nodes, save as doc note
     const noteId = 'func-' + (currentNode.name || currentNode.label).replace(/\./g, '-');
     saveNote(noteId, document.getElementById('editor-input').value);
@@ -2655,7 +2661,7 @@ async function analyzeImpact() {
         <div class="impact-title">Affected Functions (${affected.length})</div>`;
       for (const func of affected.slice(0, 20)) {
         const funcName = func.name || func.qualified_name || 'unknown';
-        html += `<div class="impact-item impact-func-item" data-func-id="${escapeAttr(funcName)}" style="font-family: var(--font-ui); font-size: 11px; cursor: pointer;">• ${escapeHtml(funcName)}</div>`;
+        html += `<div class="impact-item impact-func-item" data-node-id="${escapeAttr(codeNodeId(func))}" style="font-family: var(--font-ui); font-size: 11px; cursor: pointer;">• ${escapeHtml(funcName)}</div>`;
       }
       if (affected.length > 20) {
         html += `<div class="impact-item" style="font-size: 11px; color: var(--text-muted);">... and ${affected.length - 20} more</div>`;
@@ -2685,7 +2691,7 @@ async function analyzeImpact() {
     
     preview.innerHTML = html;
     preview.querySelectorAll('.impact-func-item').forEach(el => {
-      el.addEventListener('click', () => selectNodeById('func:' + el.dataset.funcId));
+      el.addEventListener('click', () => selectNodeById(el.dataset.nodeId));
     });
   } catch (e) {
     console.error('Impact analysis error:', e);
@@ -2757,7 +2763,7 @@ async function confirmDelete() {
   closeDeleteModal();
   
   try {
-    const resp = await fetch(`${baseHost}/note/${encodeURIComponent(projectId)}/${encodeURIComponent(noteId)}`, {
+    const resp = await fetch(`${baseHost}/note/${encodeURIComponent(projectId)}/${encodeURIComponent(noteId.replace('note:', ''))}`, {
       method: 'DELETE',
     });
     
@@ -2781,7 +2787,7 @@ async function confirmDelete() {
     updateExplorer(currentView);
     
     // Refresh graph
-    updateGraph();
+    renderGraph();
     
     updateStatus(`Note "${noteTitle || noteId}" deleted`);
   } catch (e) {
@@ -2818,8 +2824,12 @@ function openLinkedNote(name) {
 }
 
 function openMention(name) {
-  // Find in code graph
-  const func = graphData.nodes.find(n => n.name === name || n.label === name);
+  // Prefer the node the open note links to, as the server resolved the name
+  const matches = graphData.nodes.filter(n => n.id.startsWith('func:') && (
+    n.id === 'func:' + name || n.id.endsWith('/' + name) || n.qualified_name === name || n.name === name));
+  const linked = new Set(graphData.edges
+    .filter(e => e.type === 'mentions' && e.source === currentNode?.id).map(e => e.target));
+  const func = matches.find(n => linked.has(n.id)) || matches[0];
   if (func) {
     switchView('code');
     selectNodeById(func.id);

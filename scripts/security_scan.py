@@ -9,7 +9,8 @@ as a critical finding and must be manually reviewed and justified.
 
 Usage:
     python scripts/security_scan.py
-    python scripts/security_scan.py --expected-hash <hash>
+    python scripts/security_scan.py --expected-hash <hash>  # default: the commit
+                                     # this repository records for the submodule
     python scripts/security_scan.py --skip-audit
 
 Exit codes:
@@ -26,7 +27,11 @@ import sys
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from build_engine_assets import engine_pin_problems, pinned_engine_sha  # noqa: E402
 
 
 class Severity(Enum):
@@ -258,9 +263,14 @@ class SecurityScanner:
             "Trellis spawns the bundled code-graph-mcp binary as a subprocess",
         ),
         (
-            r"webbrowser\.open\s*\(\s*['\"]http://localhost:\d+['\"]\s*\)",
+            r"f['\"]http://localhost:\{os\.environ\.get\('TRELLIS_PORT', '\d+'\)\}['\"]",
             "Hardcoded HTTP(S) URL",
             "Trellis opens the user's default browser to localhost after starting",
+        ),
+        (
+            r"importlib\.import_module\(name\)\.register\(app, sys\.modules\[__name__\]\)",
+            "Dynamic Python import",
+            "plugin loader: imports only the modules the operator names in TRELLIS_PLUGINS",
         ),
         (
             r"https://rustup\.rs/",
@@ -720,28 +730,38 @@ def run_cargo_audit(source_dir: Path, skip: bool = False) -> bool:
     return True
 
 
-def verify_commit_hash(source_dir: Path, expected_hash: Optional[str]) -> bool:
-    """Verify code-graph-mcp submodule commit hash."""
-    if not expected_hash:
-        return True
-
+def verify_commit_hash(
+    source_dir: Path, expected_hash: str, allow_unpinned: bool = False
+) -> bool:
+    """Verify the code-graph-mcp checkout is expected_hash without local changes."""
     print(f"[SCAN] Verifying commit hash: {expected_hash}...")
-    result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=source_dir,
-        capture_output=True,
-        text=True,
-    )
-    actual_hash = result.stdout.strip()
-
-    if actual_hash != expected_hash:
-        print("[FAIL] Hash mismatch!")
-        print(f"   Expected: {expected_hash}")
-        print(f"   Actual:   {actual_hash}")
-        return False
+    errors, warnings = engine_pin_problems(source_dir, expected_hash)
+    for warning in warnings:
+        print(f"[WARN] {warning}")
+    for error in errors:
+        print(f"[{'WARN' if allow_unpinned else 'FAIL'}] Engine checkout: {error}")
+    if errors:
+        return allow_unpinned
 
     print("[PASS] Commit hash verified")
     return True
+
+
+def scan_trellis_python(project_root: Path) -> SecurityScanner:
+    """Scan the Python files Trellis ships or releases with."""
+    scanner = SecurityScanner(project_root)
+    scanner.scan_directory(project_root / "src")
+    scanner.scan_directory(project_root / "scripts")
+    scanner.scan_file(project_root / "server.py")
+    scanner.scan_file(project_root / "spec_manager.py")
+    # Exclude vendored code-graph-mcp Python scripts and the scanner itself
+    scanner.findings = [
+        f
+        for f in scanner.findings
+        if "third_party" not in f.file.parts
+        and f.file.as_posix() != "scripts/security_scan.py"
+    ]
+    return scanner
 
 
 def get_code_graph_info(project_root: Path) -> Tuple[str, str]:
@@ -776,7 +796,14 @@ def main() -> None:
         "--expected-hash",
         type=str,
         default=None,
-        help="Expected git commit hash for code-graph-mcp submodule",
+        help="Expected git commit hash for code-graph-mcp submodule "
+        "(default: the commit this repository records for it)",
+    )
+    parser.add_argument(
+        "--allow-unpinned-engine",
+        action="store_true",
+        help="warn instead of failing when the engine checkout differs from the "
+        "commit recorded in this repository, or has local changes",
     )
     parser.add_argument(
         "--skip-audit",
@@ -807,24 +834,16 @@ def main() -> None:
 
     # 2. Static pattern scan of Trellis Python source
     print("\n[SCAN] Scanning Trellis Python source patterns...")
-    py_scanner = SecurityScanner(project_root)
-    py_scanner.scan_directory(project_root / "src")
-    py_scanner.scan_directory(project_root / "scripts")
-    py_scanner.scan_file(project_root / "server.py")
-    # Exclude vendored code-graph-mcp Python scripts and the scanner itself
-    py_scanner.findings = [
-        f
-        for f in py_scanner.findings
-        if "third_party" not in str(f.file).replace("\\", "/")
-        and str(f.file) != "scripts\\security_scan.py"
-    ]
-    results.append(py_scanner.print_report())
+    results.append(scan_trellis_python(project_root).print_report())
 
     # 3. Cargo audit for known Rust vulnerabilities
     results.append(run_cargo_audit(source_dir, args.skip_audit))
 
     # 4. Commit hash verification
-    results.append(verify_commit_hash(source_dir, args.expected_hash))
+    expected_hash = args.expected_hash or pinned_engine_sha()
+    results.append(
+        verify_commit_hash(source_dir, expected_hash, args.allow_unpinned_engine)
+    )
 
     print("\n" + "=" * 60)
     if all(results):

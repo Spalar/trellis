@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.6.0 — 2026-12-31
+
+Upgrade notes: every existing index is rebuilt once, by the engine, the first
+time 0.6.0 opens it (index format v126 → v146). Do not run 0.5.0 and 0.6.0
+against the same repository at the same time: each would rebuild the other's
+index. `/health` reports the new version. No Python dependency changed.
+
+### Engine: code-graph-mcp 0.184.0 → 0.205.0
+Fork merge of 240 upstream commits; the fork still adds only its two
+regression tests. `Cargo.lock` carries compatible bumps on top of upstream
+(`serde_json` 1.0.158 and others), so `cargo audit` reports no known
+vulnerabilities; 0.184.0's lockfile had ten open advisories by now.
+Upstream's own notes list the call-binding and security fixes per release.
+
+### Changed behaviour (check your callers)
+- **Unknown project is 404, not 500.** REST routes answer
+  `404 {"error", "code": "unknown_project"}` for an unregistered id.
+- **Graph node ids are unique.** Functions are `func:<file_path>:<qualified_name>`
+  in `/graph`, the knowledge graph and the visualizer; same-named functions in
+  different files used to share one id. Note mentions accept `@path/file.py:name`.
+- **One registration per repo.** A sync with `--project-id` no longer also
+  lists the repo under its folder name.
+- **A full `path:name` wins.** `tools/main.py:main` no longer resolves to a
+  root `main.py:main`.
+- **Search source is clean.** `GET /projects/{id}/search` returns whole lines
+  read from the file with `code_lines`/`more`, not the index's 4 KB cut.
+
+### Added
+- `POST /projects`, `POST /graph/{id}/sync?background=true`,
+  `GET /projects/{id}/symbol/{symbol}` and the settings
+  `TRELLIS_PROJECT_ROOTS`, `TRELLIS_MANAGED_PROJECTS_ONLY`,
+  `TRELLIS_UI_TICKETS`, `TRELLIS_PLUGINS` (docs/INTEGRATION.md), so a backend
+  can run Trellis without patching its source.
+- Impact answers state up front when a name has several definitions and which
+  one the report covers (`ambiguity`).
+- MCP answers that exceed the budget are shortened and labelled (`_trimmed`)
+  instead of refused; `trellis_get_function` pages through long source
+  (`from_line`, `include_source`); `trellis_analyze_impact` takes
+  `max_callers`, `trellis_trace_path` takes `limit`.
+- Tool results are sent once (no duplicate structured copy) and the server
+  instructions are shorter; usage stats record response size per tool.
+- `TRELLIS_SYNC_TIMEOUT` (default one hour) for index builds.
+
+### Fixed
+- The engine no longer stalls after many edits (its error output was never read).
+- Empty and relative project ids no longer resolve to folders outside a project.
+- `server.py ui` on a network bind no longer serves the page, with the key in
+  it, without credentials.
+- Listing projects no longer starts an engine per project.
+- JS dynamic-call edges, CLI parser detection, Django routes, project.md
+  parsing, note ids and usage counting: see the `tests/test_fix_*` files.
+
 ## v0.5.0 — 2026-11-03
 
 Benchmarks below: a Python/Django project with 875 Python files and ~11k

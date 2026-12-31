@@ -39,6 +39,7 @@ def update_vulnerable_dependencies(source_dir: Path) -> None:
         "anyhow",
         "memmap2",
         "rand",
+        "serde_json",
     ]
 
     def cargo_update(spec: str):

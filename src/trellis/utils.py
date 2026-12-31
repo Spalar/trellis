@@ -2,9 +2,19 @@
 
 import json
 import os
+import re
 import sqlite3
+import stat
 from pathlib import Path
 from typing import Dict, Optional, Tuple
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove the colour codes the engine writes to its log."""
+    return _ANSI.sub("", text)
 
 
 def get_trellis_data_dir() -> Path:
@@ -23,11 +33,8 @@ def _is_junction(path: Path) -> bool:
     if os.name != "nt":
         return False
     try:
-        import stat
-
-        st = os.lstat(path)
-        return stat.S_ISDIR(st.st_mode) and st.st_nlink > 1
-    except (OSError, AttributeError):
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
         return False
 
 
@@ -84,10 +91,20 @@ def _record_project(project_path: Path) -> None:
     Writes ~/.trellis/projects/<name>/project.json with the repo path. The
     code graph itself no longer lives there (see get_code_graph_path), but
     notes and this registry stay centralized.
+
+    Does nothing when the repo is already registered under any id (so a sync
+    with --project-id lists the project once, not also under its folder
+    name), or when TRELLIS_MANAGED_PROJECTS_ONLY=1 (an integrating backend
+    then owns the registry and only explicit registrations count).
     """
     try:
         if any(part.startswith("_MEI") for part in project_path.parts):
             # PyInstaller temp extraction dir — never a real project.
+            return
+        if os.environ.get("TRELLIS_MANAGED_PROJECTS_ONLY") == "1":
+            return
+        here = os.path.normcase(str(project_path))
+        if any(os.path.normcase(path) == here for path in list_registered_projects().values()):
             return
         project_dir = get_trellis_data_dir() / "projects" / project_path.name
         project_dir.mkdir(parents=True, exist_ok=True)
@@ -111,7 +128,7 @@ def register_project(project_id: str, repo_path) -> None:
     """
     repo = Path(repo_path).resolve()
     pid = (project_id or "").strip()
-    if not pid or "/" in pid or "\\" in pid or ":" in pid:
+    if not pid.strip(".") or "/" in pid or "\\" in pid or ":" in pid:
         pid = repo.name
     try:
         project_dir = get_trellis_data_dir() / "projects" / pid
@@ -136,7 +153,7 @@ def unregister_project(project_id: str) -> bool:
     tolerated. Never touches the repository path itself.
     """
     pid = (project_id or "").strip()
-    if not pid or "/" in pid or "\\" in pid or ":" in pid:
+    if not pid.strip(".") or "/" in pid or "\\" in pid or ":" in pid:
         return False
     try:
         marker = get_trellis_data_dir() / "projects" / pid / "project.json"
@@ -153,7 +170,7 @@ def _sync_status_dir(project_id: str) -> Optional[Path]:
     sanitized to a safe key (empty or path-like: no repo path to fall back to
     here, unlike register_project)."""
     pid = (project_id or "").strip()
-    if not pid or "/" in pid or "\\" in pid or ":" in pid:
+    if not pid.strip(".") or "/" in pid or "\\" in pid or ":" in pid:
         return None
     return get_trellis_data_dir() / "projects" / pid
 

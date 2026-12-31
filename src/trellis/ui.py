@@ -9,6 +9,7 @@ sharing the same route mounting.
 
 from __future__ import annotations
 
+import json
 import re
 
 from fastapi import FastAPI
@@ -34,14 +35,17 @@ def mount_ui_routes(app: FastAPI, version: str) -> None:
         """Serve visualizer HTML with the launch token embedded."""
         if visualizer_path.exists():
             html = visualizer_path.read_text(encoding="utf-8")
-            token_script = (
-                f'<script>window.TRELLIS_TOKEN = "{core.current_token()}";</script>'
-            )
+            # "<" is escaped so a token cannot close the script element. The
+            # f-string placeholder is an anchor Flowstate's image build patches.
+            token = json.dumps(f"{core.page_token()}").replace("<", "\\u003c")
+            token_script = f"<script>window.TRELLIS_TOKEN = {token};</script>"
             if "</head>" in html:
                 html = html.replace("</head>", token_script + "</head>", 1)
             else:
                 html = token_script + html
-            return HTMLResponse(html)
+            # The page carries a credential: keep it out of caches and referrers.
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+            return HTMLResponse(html, headers=headers)
         return JSONResponse({"message": "Trellis UI", "version": version})
 
     @app.get("/vendor/{filename}")
@@ -65,14 +69,18 @@ def create_ui_app(api_app: FastAPI, version: str, mcp_app=None) -> FastAPI:
     streamable-http session manager). Note the routes are spliced in rather
     than mounted: a Mount("/mcp") does not match the bare "/mcp" path under
     Starlette 1.x.
+
+    LocalHttpGuard is installed here, not left to the caller: this app's own
+    "/" embeds the token and is matched before the API app's guard runs.
     """
     lifespan = mcp_app.lifespan if mcp_app is not None else None
     app = FastAPI(title="trellis-ui", version=version, lifespan=lifespan)
+    app.add_middleware(core.LocalHttpGuard)
     mount_ui_routes(app, version)
 
     # Added last-but-one so the UI routes above take precedence (Starlette
     # matches in registration order); the API mount is the catch-all. The MCP
-    # routes come before it. The API app carries its own guard middleware.
+    # routes come before it.
     if mcp_app is not None:
         app.router.routes.extend(mcp_app.routes)
     app.mount("/", api_app)

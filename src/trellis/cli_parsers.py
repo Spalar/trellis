@@ -163,9 +163,7 @@ def parse_deps(stdout: str) -> Dict[str, Any]:
         "depended_by": [],
     }
     current = None
-    dep_re = re.compile(
-        r"^\s+(\S.*?\.(?:js|ts|jsx|tsx|py|rs|go|java|cpp|c|h|cs))\s*(?:\((\d+)\s+symbols?\)|\(depth\s+(\d+)\))"
-    )
+    dep_re = re.compile(r"^\s+(\S.*?)\s+\((?:(\d+)\s+symbols?|depth\s+(\d+))\)$")
 
     for line in lines[1:]:
         stripped = line.strip()
@@ -273,7 +271,8 @@ def parse_overview(stdout: str) -> Dict[str, Any]:
     lines = [line.rstrip() for line in stdout.splitlines() if line.strip()]
     result: Dict[str, Any] = {"files": {}}
     current_file: Optional[str] = None
-    file_re = re.compile(r"^(\S.*?\.(?:js|ts|jsx|tsx|py|rs|go|java|cpp|c|h|cs|md))")
+    # Files are the unindented lines; "[code-graph] ..." lines are notices.
+    file_re = re.compile(r"^(?!\[code-graph\])(\S.*\.\w+)$")
     symbol_re = re.compile(r"^\s+(\w+):\s+(.+?)(?:\s+\((\d+)×\))?$")
 
     for line in lines:
@@ -338,7 +337,7 @@ def parse_ast_search(stdout: str) -> List[Dict[str, Any]]:
     lines = [line.rstrip() for line in stdout.splitlines() if line.strip()]
     results: List[Dict[str, Any]] = []
     # Lines look like: "fn Component.constructor  apps/.../component.js:9-21  ((name, graphics))"
-    line_re = re.compile(r"^(\w+)\s+(\S+)\s+\s+(\S+?\.\w+):(\d+)(?:-(\d+))?\s*(.*)$")
+    line_re = re.compile(r"^(\w+)\s+(\S+)\s\s+(\S.*?\.\w+):(\d+)(?:-(\d+))?(?:\s+(.*))?$")
     for line in lines:
         m = line_re.match(line)
         if m:
@@ -349,7 +348,7 @@ def parse_ast_search(stdout: str) -> List[Dict[str, Any]]:
                     "file_path": m.group(3),
                     "start_line": int(m.group(4)),
                     "end_line": int(m.group(5)) if m.group(5) else int(m.group(4)),
-                    "signature": m.group(6).strip(),
+                    "signature": (m.group(6) or "").strip(),
                 }
             )
     return results
